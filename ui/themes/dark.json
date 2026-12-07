@@ -21,6 +21,7 @@
     "border.focus": "#D3D6DC",
     "icon.normal": "#E3E4E6",
     "icon.active": "#D3D6DC",
-    "icon.disabled": "#72757B"
+    "icon.disabled": "#72757B",
+    "status.warning": "#E5C07B"
   }
 }

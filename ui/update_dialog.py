@@ -344,6 +344,10 @@ def launch_prepared_update(root):
     shutil.copytree(APP_PATHS.code_root / 'release_tools', helper / 'release_tools',
                     ignore=shutil.ignore_patterns('__pycache__'))
     colors = [theme_manager.color(key).name() for key in ('background.window', 'text.primary', 'accent.primary')]
+    try:
+        colors.append(theme_manager.color('status.warning').name())
+    except KeyError:
+        colors.append('#E5C07B')
     env = os.environ.copy()
     env['PYTHONPATH'] = str(helper)
     with (root / 'update-handoff.log').open('ab') as output:

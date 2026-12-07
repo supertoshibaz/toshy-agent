@@ -6,7 +6,7 @@ import shutil
 import stat
 import zipfile
 from urllib.parse import quote
-from .network import ReleaseError, sha256
+from .network import ReleaseError, UpdateConflicts, sha256
 
 
 def repository(value):
@@ -36,6 +36,16 @@ def latest(network, repo):
             'notes': str(release.get('body') or ''), 'published_at': release.get('published_at') or '',
             'url': f'https://github.com/{repo}/releases/tag/' + quote(release['tag_name'], safe=''),
             'repository': repo}
+
+
+def archive_urls(repository, commit):
+    """Primary source-archive address and a mirror serving the same tree.
+
+    GitHub's API refuses binary Accept values on zipball and answers a JSON
+    request with the archive itself; codeload serves it directly.
+    """
+    return (f'https://api.github.com/repos/{repository}/zipball/{commit}',
+            f'https://codeload.github.com/{repository}/zip/{commit}')
 
 
 def safe_name(name):
@@ -117,7 +127,16 @@ def inventory(root):
             and p.name != 'release-manifest.json'}
 
 
-def verify(root, expected_version=None):
+def conflict_message(changed, missing, extra, *, title='Release file inventory or SHA-256 verification failed.', limit=20):
+    lines = [title]
+    for label, names in (('Changed', changed), ('Missing', missing), ('Extra', extra)):
+        if names:
+            shown = ', '.join(names[:limit]) + (' …' if len(names) > limit else '')
+            lines.append(f'{label} ({len(names)}): {shown}')
+    return '\n'.join(lines)
+
+
+def verify(root, expected_version=None, *, lenient=False):
     root = Path(root)
     manifest = json.loads((root / 'release-manifest.json').read_text(encoding='utf-8'))
     config = json.loads((root / 'release.json').read_text(encoding='utf-8'))
@@ -136,8 +155,19 @@ def verify(root, expected_version=None):
     if manifest.get('version') != config['version']:
         raise ReleaseError('Release inventory version differs.')
     actual = inventory(root)
-    if actual != manifest['files']:
-        raise ReleaseError('Release file inventory or SHA-256 verification failed.')
+    expected = manifest['files']
+    if actual != expected:
+        changed = sorted(name for name, digest in actual.items() if name in expected and expected[name] != digest)
+        missing = sorted(name for name in expected if name not in actual)
+        extra = sorted(name for name in actual if name not in expected)
+        if missing and lenient:
+            # Lenient callers tolerate local edits, but cannot recover a tree
+            # that no longer contains every release file.
+            raise ReleaseError('The installation is incomplete; missing release files: '
+                               + ', '.join(missing[:20]) + (' …' if len(missing) > 20 else ''))
+        if not lenient:
+            raise UpdateConflicts(conflict_message(changed, missing, extra),
+                                  changed=changed, missing=missing, extra=extra)
     for required in ('app.py', 'run_ui.py', 'core/version.py', 'release_tools/engine.py',
                      'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt',
                      'elements/lsp/lsp_defaults.json', 'modules/skills/__init__.py',

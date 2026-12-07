@@ -21,6 +21,21 @@ class Cancelled(ReleaseError):
     pass
 
 
+class UpdateConflicts(ReleaseError):
+    """Inventory mismatch between an installation and a release.
+
+    changed/missing/extra carry sorted release-relative file names; resolvable
+    marks a mismatch the updater window may offer to the user for a decision.
+    """
+
+    def __init__(self, message, *, changed=(), missing=(), extra=(), resolvable=False):
+        super().__init__(message)
+        self.changed = sorted(changed)
+        self.missing = sorted(missing)
+        self.extra = sorted(extra)
+        self.resolvable = resolvable
+
+
 def tls_context():
     """Use native platform trust; fall back only if it cannot initialize."""
     try:
@@ -55,6 +70,34 @@ def sha256(path):
     return h.hexdigest()
 
 
+def address(url):
+    """Request address without its query string: signed download tokens live there."""
+    target = urlsplit(url) if url else None
+    return (target.scheme + '://' + target.netloc + target.path) if target else ''
+
+
+def server_message(payload):
+    """Short human message an API sends inside an error body."""
+    try:
+        value = json.loads(payload)
+    except (TypeError, ValueError, UnicodeError):
+        return ''
+    message = value.get('message') if isinstance(value, dict) else None
+    return ' '.join(str(message).split())[:300] if message else ''
+
+
+def download_headers(url):
+    """Content negotiation for a file download.
+
+    GitHub's API rejects binary Accept values for zipball and tarball archives and
+    hands the archive itself to a JSON request, so that host needs its own value.
+    """
+    target = urlsplit(url)
+    if target.hostname == 'api.github.com' and '/releases/assets/' not in target.path:
+        return {'Accept': 'application/vnd.github+json'}
+    return {'Accept': 'application/octet-stream'}
+
+
 class Network:
     def __init__(self, cancel=None, progress=None, *, wait=False):
         self.cancel = cancel or threading.Event()
@@ -70,21 +113,28 @@ class Network:
         self.check()
         if isinstance(error, HTTPError):
             code = error.code
+            try:
+                payload = error.read(4096).decode('utf-8', 'replace')
+            except (OSError, ValueError, AttributeError):
+                payload = ''
             error.close()
             if code not in (408, 425, 429, 500, 502, 503, 504):
-                raise ReleaseError(f'HTTP {code}. Check the repository URL, visibility and release.') from error
+                where = address(url)
+                plain = payload.strip().splitlines()[0][:200] if payload.strip() else ''
+                detail = server_message(payload) or plain
+                raise ReleaseError(f'HTTP {code}' + (f' from {where}' if where else '')
+                                   + (f': {detail}' if detail else '')
+                                   + '. Check the repository URL, visibility and release.') from error
         reason = getattr(error, 'reason', error)
         if isinstance(reason, ssl.SSLError):
-            # Query strings can contain signed download tokens.
-            target = urlsplit(url) if url else None
-            address = (target.scheme + '://' + target.netloc + target.path) if target else 'HTTPS request'
+            where = address(url) or 'HTTPS request'
             if isinstance(reason, ssl.SSLCertVerificationError):
                 detail = getattr(reason, 'verify_message', None) or str(reason)
                 code = getattr(reason, 'verify_code', None)
                 suffix = f' (verification code {code})' if code is not None else ''
-                raise ReleaseError(f'TLS certificate verification failed for {address}: {detail}{suffix}. '
+                raise ReleaseError(f'TLS certificate verification failed for {where}: {detail}{suffix}. '
                                    'Check system time, trusted certificates and HTTPS interception.') from error
-            raise ReleaseError(f'TLS connection failed for {address}: {reason}') from error
+            raise ReleaseError(f'TLS connection failed for {where}: {reason}') from error
         if not self.wait and attempt >= 2:
             raise ReleaseError(f'Network request failed: {error}') from error
         delay = min(30, 2 ** min(attempt + 1, 5))
@@ -112,7 +162,7 @@ class Network:
             except (ValueError, UnicodeError) as e:
                 raise ReleaseError('The server returned invalid JSON.') from e
 
-    def download(self, url, target, *, digest=None, size=None, limit=2 * 1024 ** 3):
+    def download(self, url, target, *, digest=None, size=None, limit=2 * 1024 ** 3, fallback=None):
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file() and digest and sha256(target) == digest:
@@ -128,7 +178,7 @@ class Network:
                 except (OSError, ValueError):
                     previous = {}
                 offset = partial.stat().st_size if partial.exists() and previous.get('url') == url and previous.get('etag') else 0
-                headers = {'Accept': 'application/octet-stream'}
+                headers = download_headers(url)
                 if offset:
                     headers.update(Range=f'bytes={offset}-', **{'If-Range': previous['etag']})
                 with self.request(url, headers) as r:
@@ -182,7 +232,19 @@ class Network:
                     partial.unlink(missing_ok=True)
                     metadata.unlink(missing_ok=True)
                     continue
-                self.retry(e, attempt)
+                try:
+                    self.retry(e, attempt, url=url)
+                except ReleaseError:
+                    if fallback and url != fallback:
+                        # Some hosts reject a mirror's content negotiation; the
+                        # fallback serves the same bytes from another address.
+                        url = fallback
+                        attempt = 0
+                        partial.unlink(missing_ok=True)
+                        metadata.unlink(missing_ok=True)
+                        self.progress(f'Primary download address was refused; retrying from {address(url)}.')
+                        continue
+                    raise
                 attempt += 1
             except (URLError, TimeoutError, ConnectionError, IncompleteRead, RemoteDisconnected, ssl.SSLError) as e:
                 self.retry(e, attempt, url=url)

@@ -297,7 +297,8 @@ class Installer:
                     if info.get('repository') != repo or not re.fullmatch('[0-9a-f]{40}', info.get('commit', '')):
                         raise ReleaseError('Invalid selected release identity.')
                     archive = self.root / 'cache' / (info['commit'] + '.zip')
-                    self.network.download(f'https://api.github.com/repos/{info["repository"]}/zipball/{info["commit"]}', archive)
+                    url, mirror = source.archive_urls(info['repository'], info['commit'])
+                    self.network.download(url, archive, fallback=mirror)
                     stage = Path(tempfile.mkdtemp(prefix='source-', dir=self.root))
                     original = source.extract(archive, stage, strip_root=True)
                     config = source.verify(original, info['version'])
@@ -389,10 +390,10 @@ class Installer:
                    'print("Application UI imports ready")')
         self.run([python_in(environment or (self.root if layout.is_portable(self.root) else program) / '.venv'), '-c', script, model, program], env=env, label='Checking Qt, application and embedding model')
 
-    def activate(self, *, shortcuts=True, wait_for_startup=False):
+    def activate(self, *, shortcuts=True, wait_for_startup=False, resolution=None):
         if layout.is_portable(self.root):
             from .portable import activate
-            return activate(self, shortcuts=shortcuts, wait_for_startup=wait_for_startup)
+            return activate(self, shortcuts=shortcuts, wait_for_startup=wait_for_startup, resolution=resolution)
         with layout.lock(self.root):
             state = self.state()
             pending = state.get('pending')

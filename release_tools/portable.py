@@ -16,7 +16,7 @@ import threading
 import copy
 from . import layout, source, system
 from . import UPDATER_VERSION
-from .network import ReleaseError, sha256
+from .network import ReleaseError, UpdateConflicts, sha256
 
 
 def target(root, name):
@@ -96,19 +96,32 @@ def restore_environment(engine, program):
         engine.network.cancel = network_cancel
 
 
-def replace_source(root, program, previous=None):
+def replace_source(root, program, previous=None, resolution=None):
     """Replace individual files atomically, retaining unowned/modified files."""
     config = source.verify(program)
     manifest = layout.read_json(program / 'release-manifest.json')['files']
     old = (previous or {}).get('files', {})
+    approved = set(resolution or ())
+    conflicts = []
     # Check the whole transaction before replacing the first source file.
     for name, digest in manifest.items():
         out = target(root, name)
-        if out.exists() and (not out.is_file() or (
-                sha256(out) != digest and (name not in old or sha256(out) != old[name]))):
+        if not out.exists():
+            continue
+        if not out.is_file():
             raise ReleaseError('Preserved a locally modified file; resolve it before updating: ' + name)
+        local = sha256(out)
+        if local != digest and (name not in old or local != old[name]):
+            conflicts.append(name)
+    if conflicts and resolution is None:
+        raise UpdateConflicts(source.conflict_message(conflicts, [], [],
+            title='Installed files differ from the release.'), changed=conflicts, resolvable=True)
+    kept = {name for name in conflicts if name not in approved}
     for name in [*manifest, 'release-manifest.json']:
         out = target(root, name)
+        if name in kept:
+            # The user chose to keep the local version of this file.
+            continue
         origin = program / name
         if out.is_file() and sha256(out) == sha256(origin):
             continue
@@ -181,7 +194,9 @@ def recover(engine, state):
 def _restore_source(root, saved, incoming):
     # Recovery source is already verified. Changes from the interrupted version
     # are installer-owned, so they may be overwritten by its prior snapshot.
-    source.verify(saved)
+    # The snapshot may legitimately contain the user's modified files, so the
+    # inventory check is lenient; missing release files remain fatal.
+    source.verify(saved, lenient=True)
     replace_source(root, saved, {'files': dict(incoming)})
 
 
@@ -219,8 +234,9 @@ def prepare(engine, *, repository='', local_source=None, components=(), skip_sys
         if stage.is_symlink() or old_source.is_symlink():
             raise ReleaseError('Installer staging directories cannot be links.')
         # Keep a verified source/lock copy before preparing the new environment.
+        # Local edits do not block preparing; the snapshot preserves them.
         if state.get('current'):
-            source.verify(root)
+            source.verify(root, lenient=True)
             shutil.rmtree(old_source, ignore_errors=True)
             source.copy_source(root, old_source)
         engine.record(status='preparing-portable')
@@ -240,7 +256,8 @@ def prepare(engine, *, repository='', local_source=None, components=(), skip_sys
                 if info.get('repository') != repo or not re.fullmatch('[0-9a-f]{40}', info.get('commit', '')):
                     raise ReleaseError('Invalid selected release identity.')
                 archive = root / 'cache' / (info['commit'] + '.zip')
-                engine.network.download(f'https://api.github.com/repos/{repo}/zipball/{info["commit"]}', archive)
+                url, mirror = source.archive_urls(repo, info['commit'])
+                engine.network.download(url, archive, fallback=mirror)
                 temp = Path(tempfile.mkdtemp(prefix='source-', dir=work))
                 original = source.extract(archive, temp, strip_root=True)
                 config = source.verify(original, info['version'])
@@ -314,7 +331,7 @@ def prepare(engine, *, repository='', local_source=None, components=(), skip_sys
                 shutil.rmtree(temp, ignore_errors=True)
 
 
-def activate(engine, *, shortcuts=True, wait_for_startup=False):
+def activate(engine, *, shortcuts=True, wait_for_startup=False, resolution=None):
     from .engine import python_in
     from .migrations import scripts, restore_backup
     root = engine.root
@@ -339,10 +356,22 @@ def activate(engine, *, shortcuts=True, wait_for_startup=False):
             raise ReleaseError('Installer recovery directory cannot be a link.')
         shutil.rmtree(recovery, ignore_errors=True)
         previous_manifest = {}
+        drift_extra = []
         # On first in-place install the source is already present, and is still
         # a useful recovery point if shortcut creation or verification fails.
         if (root / 'release-manifest.json').is_file():
-            source.verify(root)
+            try:
+                source.verify(root)
+            except UpdateConflicts as drift:
+                if drift.missing:
+                    shown = ', '.join(drift.missing[:20]) + (' …' if len(drift.missing) > 20 else '')
+                    raise ReleaseError('The installation is incomplete; missing release files: ' + shown
+                                       + '. Run repair or reinstall before updating.')
+                # Local edits and user-added files do not block the update; the
+                # per-file conflict scan below still guards the release files.
+                drift_extra = drift.extra
+                engine.progress('Local files differ from the release inventory; '
+                                'they are checked against the new release before replacing files.')
             source.copy_source(root, recovery)
             previous_manifest = layout.read_json(recovery / 'release-manifest.json')
         migrations = scripts(stage, state.get('data_schema', config['data_schema']), config['data_schema'])
@@ -355,6 +384,7 @@ def activate(engine, *, shortcuts=True, wait_for_startup=False):
                       incoming=layout.read_json(stage / 'release-manifest.json')['files'],
                       previous_state=copy.deepcopy(state), lsp_before=lsp_before,
                       updater_pid=os.getpid(), update_protocol=2,
+                      conflict_resolution=sorted(resolution) if resolution is not None else None,
                       ready_file='', ready_token='', trial_pid=None)
         try:
             from .environments import build, environment, resource_root
@@ -367,7 +397,11 @@ def activate(engine, *, shortcuts=True, wait_for_startup=False):
                 info.update(build(engine, stage, config, components=components), needs_environment=False)
             for script in migrations:
                 engine.run([python_in(environment(root, info, state)), script, root], label='Migrating application data')
-            replace_source(root, stage, previous_manifest)
+            try:
+                replace_source(root, stage, previous_manifest, resolution=resolution)
+            except UpdateConflicts as conflicts:
+                conflicts.extra = sorted((set(conflicts.extra) | set(drift_extra)) - set(conflicts.changed))
+                raise
             layout.seed_data(root, root)
             path = root / 'elements/lsp/lsp_config.json'
             conf = layout.read_json(path, {'servers': {}})
