@@ -253,6 +253,14 @@ class CanvasTools:
     def tool_press(self, event):
         if event.button() != Qt.LeftButton or not self.meta or not self.edit_enabled:
             return False
+        # Ctrl samples a colour while a drawing tool is selected. Keep the
+        # real tool/brush preferences untouched and never start a gesture.
+        if (self.tool in ("brush", "fill", "rectangle", "ellipse", "line")
+                and event.modifiers() & Qt.ControlModifier
+                and self._gesture is None and not self.export_mode
+                and self._text_box is None):
+            self.sample_requested.emit(self.world_at(event.position()))
+            return True
         if self.selection_clear_rect().contains(event.position()):
             self.set_selection(None)
             return True

@@ -435,8 +435,10 @@ class LlmClient:
                     if match:
                         message['reasoning_content'] = match.group(1)
                         message['content'] = content[match.end():]
-            if answer_only:
-                payload['chat_template_kwargs'] = {'enable_thinking': False}
+            # Prefix-safe final answer: never inject chat_template_kwargs /
+            # enable_thinking here. Mutating the template kwargs changes the
+            # rendered system message and defeats the provider/prompt cache.
+            # The final answer is requested by instructions/messages only.
             if continuation and formatted_messages and formatted_messages[-1].get('role') == 'assistant':
                 last = formatted_messages[-1]
                 content = last.get('content')

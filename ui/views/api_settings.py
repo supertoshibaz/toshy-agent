@@ -10,7 +10,7 @@ import json
 import uuid
 
 import httpx
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QRadioButton, QSizePolicy, QSpinBox, QPlainTextEdit, QToolButton, QVBoxLayout, QWidget)
 from ui.widgets.dialogs import InputDialog as QInputDialog
 from ui.widgets.dialogs import MessageBox as QMessageBox
@@ -78,6 +78,12 @@ class ApiSettingsPage(SettingsPage):
             tr('ui.caption.37c516533f37')), parent=parent)
         self.body_layout.setSizeConstraint(QLayout.SetMinimumSize)
         self.runner = AsyncRunner(self)
+        self.credential_runner = AsyncRunner(self, max_threads=1)
+        self._loading_profile = False
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(650)
+        self._autosave_timer.timeout.connect(self._autosave)
         self.settings = load_settings()
         self._loaded_id = None
         self._expanded_id = None
@@ -233,14 +239,11 @@ class ApiSettingsPage(SettingsPage):
             (tr('ui.caption.0a6258a5f30f'), tr('ui.caption.20a1d05c2804'), self.compat_images),
         ]:
             row(title, description, widget, self.compatibility.body_layout)
-        self.save_button = localize(QPushButton('', self), 'ui.settings.save_b4d3')
         actions = QWidget(self)
         actions.setObjectName('ApiSaveBar')
         actions_layout = QHBoxLayout(actions)
         actions_layout.setContentsMargins(0, 12, 0, 0)
         actions_layout.setSpacing(12)
-        actions_layout.addWidget(self.save_button)
-        self.save_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.status = QLabel(actions)
         self.status.setObjectName('ApiSaveStatus')
         self.status.setTextFormat(Qt.PlainText)
@@ -254,7 +257,6 @@ class ApiSettingsPage(SettingsPage):
         for title, kind in [(tr('ui.api_settings.local_model_1ad4'), 'local'), (tr('ui.api_settings.api_provider_23dc'), 'api')]:
             add_caption_action(create_menu, 'addAction', title).triggered.connect(lambda checked=False, kind=kind: self._add_connection(mode=kind))
         self.create_button.setMenu(create_menu)
-        self.save_button.clicked.connect(lambda: self._save_then())
         self.catalog_button.clicked.connect(lambda: self._save_then('models'))
         self.forget_button.clicked.connect(self._forget_key)
         self.reveal_key_button.clicked.connect(lambda: self._toggle_key())
@@ -263,7 +265,77 @@ class ApiSettingsPage(SettingsPage):
         self.name.textChanged.connect(self._update_card_title)
         self.url.textChanged.connect(self._update_catalog_buttons)
         self.provider.currentIndexChanged.connect(self._provider_changed)
+        self._install_autosave()
         self._update_visibility()
+
+    def _install_autosave(self):
+        for control in (
+            self.name, self.url, self.model, self.key_env, self.auth_header,
+            self.auth_prefix, self.effort_levels, self.temperature,
+            self.token_parameter,
+        ):
+            control.textChanged.connect(self._queue_autosave)
+        for control in (self.extra_body, self.extra_headers):
+            control.textChanged.connect(self._queue_autosave)
+        for control in (
+            self.mode, self.provider, self.protocol, self.reasoning_mode,
+            self.compat_tools, self.compat_images, self.key_storage,
+        ):
+            control.currentIndexChanged.connect(self._queue_autosave)
+        self.max_tokens.valueChanged.connect(self._queue_autosave)
+        for control in (self.require_key, self.usage, self.env_proxy):
+            control.toggled.connect(self._queue_autosave)
+        # The credential field is only editable after explicit reveal.
+        self.key.textEdited.connect(self._queue_autosave)
+
+    def _queue_autosave(self, *_):
+        if not self._loading_profile and not self._busy_flag:
+            self._autosave_timer.start()
+
+    def _autosave(self):
+        if self._loading_profile or self._busy_flag:
+            return
+        try:
+            self._capture()
+            if self.settings['connections'] and not self.settings.get('selected'):
+                raise ValueError(tr('api.create_connection_required'))
+            self.settings = save_settings(self.settings)
+        except (OSError, ValueError, TypeError) as error:
+            # Keep invalid intermediate text/JSON editable; commit the moment
+            # the full value becomes valid rather than losing the draft.
+            bind_caption(self.status, tr('ui.caption.d4c8d9f33807') + str(error))
+            return
+        bind_caption(self.status, '')
+        from ui.event_bus import event_bus
+        event_bus.model_profiles_changed.emit()
+        if not self._key_drafts:
+            return
+        drafts = dict(self._key_drafts)
+        self._key_drafts.clear()
+        records = {item['id']: copy.deepcopy(item) for item in self.settings['connections']}
+        def persist_credentials():
+            cleared = []
+            for identity, key in drafts.items():
+                record = records.get(identity)
+                if record is None:
+                    continue
+                if record.get('key_storage', 'os') == 'os':
+                    store_key(identity, key)
+                if not key:
+                    cleared.append(identity)
+                remember_runtime_key(identity, key)
+            from core.model_connections import push_runtime_keys
+            push_runtime_keys(clear=cleared)
+        def failed(error):
+            # Secrets must never appear in UI diagnostics.
+            message = str(error)
+            for secret in drafts.values():
+                if secret:
+                    message = message.replace(secret, tr('ui.caption.b6740277873f'))
+            bind_caption(self.status, message[:4000])
+            for identity, key in drafts.items():
+                self._key_drafts.setdefault(identity, key)
+        self.credential_runner.submit(persist_credentials, None, failed)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -343,6 +415,7 @@ class ApiSettingsPage(SettingsPage):
     def _select_connection(self, identity, checked):
         if checked:
             self.settings['selected'] = identity
+            self._queue_autosave()
 
     def _expand_connection(self, identity, expanded):
         if not expanded:
@@ -377,13 +450,13 @@ class ApiSettingsPage(SettingsPage):
                        max_tokens=self.max_tokens.value(), include_usage=self.usage.isChecked(), trust_env=self.env_proxy.isChecked(),
                        key_storage=self.key_storage.currentData(), temperature=float(temperature) if temperature else None)
         levels = [level.strip() for level in self.effort_levels.text().split(',') if level.strip()]
+        for field, editor in [('extra_body', self.extra_body), ('extra_headers', self.extra_headers)]:
+            updates[field] = json.loads(editor.toPlainText().strip() or '{}')
+        record.update(updates)
         if levels:
             record['reasoning_effort_levels'] = levels
         else:
             record.pop('reasoning_effort_levels', None)
-        for field, editor in [('extra_body', self.extra_body), ('extra_headers', self.extra_headers)]:
-            updates[field] = json.loads(editor.toPlainText().strip() or '{}')
-        record.update(updates)
         record['provider'] = (self.provider.currentData() or '') if self.mode.currentData() == 'api' else ''
         for field, editor in [('auth_header', self.auth_header), ('auth_prefix', self.auth_prefix), ('token_parameter', self.token_parameter)]:
             if editor.text():
@@ -392,11 +465,21 @@ class ApiSettingsPage(SettingsPage):
                 record.pop(field, None)
 
     def _switch_connection(self, identity=None):
+        if self._loaded_id != identity and self._autosave_timer.isActive():
+            self._autosave_timer.stop()
+            self._autosave()
         try:
             self._capture()
         except (ValueError, TypeError) as error:
             bind_caption(self.status, tr('ui.caption.82ba17684d1d') + str(error))
             return False
+        self._loading_profile = True
+        try:
+            return self._populate_connection(identity)
+        finally:
+            self._loading_profile = False
+
+    def _populate_connection(self, identity):
         self._hide_key()
         for panel in (self.api_key_panel, self.key_advanced, self.model_parameters, self.request_settings):
             panel.set_expanded(False)
@@ -451,6 +534,8 @@ class ApiSettingsPage(SettingsPage):
             self.settings['selected'] = record['id']
         self._refresh_connections()
         self._expand_connection(record['id'], True)
+        self._autosave_timer.stop()
+        self._autosave()
 
     def _remove_connection(self, identity=None):
         identity = identity or self._loaded_id
@@ -462,6 +547,9 @@ class ApiSettingsPage(SettingsPage):
                 return
         if not identity:
             return
+        if self._autosave_timer.isActive() and identity != self._loaded_id:
+            self._autosave_timer.stop()
+            self._autosave()
         try:
             remove_connection(identity)
         except Exception as error:
@@ -474,8 +562,8 @@ class ApiSettingsPage(SettingsPage):
         if self.settings.get('selected') == identity:
             self.settings['selected'] = (self.settings['connections'][0]['id'] if self.settings['connections'] else None)
         self._refresh_connections()
-        from ui.event_bus import event_bus
-        event_bus.model_profiles_changed.emit()
+        self._autosave_timer.stop()
+        self._autosave()
         set_text(self.status, 'api.connection_removed')
 
     def _update_visibility(self):
@@ -519,6 +607,9 @@ class ApiSettingsPage(SettingsPage):
         self._loading_key = False
 
     def hideEvent(self, event):
+        if self._autosave_timer.isActive():
+            self._autosave_timer.stop()
+            self._autosave()
         self._hide_key()
         super().hideEvent(event)
 
@@ -560,6 +651,7 @@ class ApiSettingsPage(SettingsPage):
         set_text(self.reveal_key_button, 'ui.api_settings.hide_0a2a')
 
     def _save_then(self, operation=None):
+        self._autosave_timer.stop()
         if operation == 'models' and self.mode.currentData() != 'api':
             return
         try:
@@ -602,7 +694,6 @@ class ApiSettingsPage(SettingsPage):
     def _busy(self, busy, text=None):
         self._busy_flag = busy
         self.rows_host.setEnabled(not busy)
-        self.save_button.setEnabled(not busy)
         bind_caption(self.status, text if text is not None else (tr('ui.caption.bd97450c8556') if busy else tr('ui.backup_settings.settings_saved_db02')))
         if not busy:
             self._update_catalog_buttons()

@@ -14,6 +14,7 @@ class TimeoutSettingsPage(SettingsPage):
         for key in BOUNDS:
             control = QSpinBox(self)
             control.setRange(*BOUNDS[key])
+            control.setKeyboardTracking(False)
             control.setValue(self.options[key])
             self.controls[key] = control
             self.add_row(SettingRow(tr('ui.timeouts.' + key), tr('ui.timeouts.' + key + '_help'),

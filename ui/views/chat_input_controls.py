@@ -172,7 +172,7 @@ class ChatInputControls(QObject):
         self.memory_action.triggered.connect(lambda: open_memory_manager(chat))
         self.tools_menu = bind_popup(QMenu(self.tools_button), self.tools_button)
         self.tools_menu.setObjectName("ChatMessageContextMenu")
-        self.raw_action = localize(add_caption_action(self.tools_menu, 'addAction', "Чистый запрос"), 'ui.chat_input_controls.clean_request_ad1d')
+        self.raw_action = localize(add_caption_action(self.tools_menu, 'addAction', "No prompt/context request"), 'ui.chat_input_controls.clean_request_ad1d')
         self.raw_action.setCheckable(True)
         bind_caption(self.raw_action, chat.raw_request_btn.toolTip(), setter='setToolTip')
         self.raw_action.toggled.connect(chat.raw_request_btn.setChecked)

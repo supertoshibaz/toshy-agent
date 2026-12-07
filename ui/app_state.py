@@ -12,6 +12,7 @@ class ApplicationState(QObject):
     materials_changed = Signal()
     project_expansion_changed = Signal(str)
     titles_changed = Signal()
+    marks_changed = Signal()
 
     def __init__(self):
         super().__init__()
@@ -30,6 +31,7 @@ class ApplicationState(QObject):
         self.folder_projects = {}
         self.session_titles = {}
         self.branch_titles = {}
+        self.session_marks = {}
         self._pending_workspaces = {}
         self._catalog_ready = False
 
@@ -51,6 +53,21 @@ class ApplicationState(QObject):
                          for s in sessions if s.get('session_id') for b in s.get('branches',[]) if b.get('name')}
         changed = (session_titles,branch_titles) != (self.session_titles,self.branch_titles)
         self.session_titles,self.branch_titles = session_titles,branch_titles
+        session_marks = {}
+        for item in sessions:
+            identity = item.get('session_id')
+            if not identity:
+                continue
+            mark = str(item.get('custom_mark') or '')
+            if mark:
+                session_marks[(identity, 'main')] = mark
+            for branch in item.get('branches', []) or []:
+                name = branch.get('name')
+                branch_mark = str(branch.get('custom_mark') or '')
+                if name and branch_mark:
+                    session_marks[(identity, name)] = branch_mark
+        marks_changed = session_marks != self.session_marks
+        self.session_marks = session_marks
         folders = {str(item['id']): item for item in snapshot.get('folders', []) if item.get('id')}
         roots = {}
         folder_projects = {}
@@ -85,6 +102,7 @@ class ApplicationState(QObject):
         if previous_assets != self.view_workspace("board"):
             self.materials_changed.emit()
         if changed:self.titles_changed.emit()
+        if marks_changed:self.marks_changed.emit()
 
     def display_session(self, session_id, branch='main'):
         title = self.session_titles.get(session_id,session_id) or 'новая'

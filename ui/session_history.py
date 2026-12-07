@@ -36,6 +36,12 @@ class SessionHistoryMixin:
             return
         if not performance_preferences.values['sessions']['keep_loaded']:
             return
+        worker = getattr(self, 'current_worker', None)
+        if worker is not None and worker.isRunning():
+            # Живой запуск нельзя замораживать: при возврате нужен свежий
+            # снимок с диска, а не карточка-полуфабрикат.
+            self._drop_cached_session(key)
+            return
         self._drop_cached_session(key)
         widgets = []
         while self.turns_layout.count() > 1:
@@ -50,20 +56,20 @@ class SessionHistoryMixin:
             'scroll': self.scroll_area.verticalScrollBar().value()}
 
     def _restore_cached_session(self, entry):
-        self._history_jump_target = None
-        self._history_before = entry['before']
-        self._history_anchor = entry['anchor']
-        self._apply_session_metadata(self.current_session_id, entry['metadata'], self.current_branch)
-        self.messages_history = entry['history']
-        self.user_turn_widgets = entry['users']
-        self.timeline_rail.set_history_markers(entry.get('timeline', []))
-        for widget in entry['widgets']:
-            self.turns_layout.insertWidget(self.turns_layout.count() - 1, widget)
-            widget.show()
-        self._auto_scroll_to_bottom = True
-        self._finish_loaded_session()
-        self.message_selection._turns_key = None
-
+        with self._remote_render():
+            self._history_jump_target = None
+            self._history_before = entry['before']
+            self._history_anchor = entry['anchor']
+            self._apply_session_metadata(self.current_session_id, entry['metadata'], self.current_branch)
+            self.messages_history = entry['history']
+            self.user_turn_widgets = entry['users']
+            self.timeline_rail.set_history_markers(entry.get('timeline', []))
+            for widget in entry['widgets']:
+                self.turns_layout.insertWidget(self.turns_layout.count() - 1, widget)
+                widget.show()
+            self._auto_scroll_to_bottom = True
+            self._finish_loaded_session()
+            self.message_selection._turns_key = None
     def _position_history_at_end(self):
         self._history_positioning = True
         self._history_scroll_passes = 0
@@ -87,6 +93,7 @@ class SessionHistoryMixin:
             self._auto_scroll_to_bottom = True
 
     def _fetch_session_for_ui(self, session_id, branch, retain_before=None):
+        self._branch_revision = self.session_manager.branch_revision(session_id, branch)
         options = performance_preferences.values['sessions']
         if not options['paged']:
             return self.session_manager.load_session(session_id, branch=branch)
@@ -104,46 +111,46 @@ class SessionHistoryMixin:
         return data
 
     def _prepend_history_page(self, payload):
-        old_widgets = [self.turns_layout.itemAt(i).widget() for i in range(self.turns_layout.count() - 1)]
-        old_history = list(self.messages_history)
-        old_users = list(self.user_turn_widgets)
-        bar = self.scroll_area.verticalScrollBar()
-        anchor = next((w for w in old_widgets if w and w.mapTo(self.scroll_area.viewport(), w.rect().topLeft()).y() + w.height() > 0), None)
-        anchor_y = anchor.mapTo(self.scroll_area.viewport(), anchor.rect().topLeft()).y() if anchor else 0
-        self._history_prepending = True
-        self._auto_scroll_to_bottom = False
-        try:
-            self.messages_history = []
-            self.user_turn_widgets = []
-            for message in payload['messages']:
-                self._render_saved_message(message)
-            old_set = set(old_widgets)
-            new_widgets = [self.turns_layout.itemAt(i).widget() for i in range(self.turns_layout.count() - 1)
-                           if self.turns_layout.itemAt(i).widget() not in old_set]
-            # Detach the entire new page before inserting it. Qt changes indexes
-            # after each remove/insert, so iterating a moving suffix is unsafe.
-            for widget in new_widgets:
-                self.turns_layout.removeWidget(widget)
-            for index, widget in enumerate(new_widgets):
-                self.turns_layout.insertWidget(index, widget)
-            if self._generation_insert_index is not None:
-                self._generation_insert_index += len(new_widgets)
-            self.messages_history.extend(old_history)
-            self.user_turn_widgets.extend(old_users)
-            self._history_before = payload.get('page', {}).get('before', 0)
-            if 'timeline' in payload:
-                self.timeline_rail.set_history_markers(payload['timeline'])
-            self._history_anchor = (payload['messages'][0].additional_kwargs.get('chat_id') if payload['messages'] else self._history_anchor)
-            self.turns_layout.invalidate()
-            self.turns_layout.activate()
-            if anchor:
-                bar.setValue(bar.value() + anchor.mapTo(self.scroll_area.viewport(), anchor.rect().topLeft()).y() - anchor_y)
-            self.timeline_rail.update_turns(self.user_turn_widgets)
-            self.message_selection._turns_key = None
-            self.chat_references.refresh()
-        finally:
-            self._history_prepending = False
-
+        with self._remote_render():
+            old_widgets = [self.turns_layout.itemAt(i).widget() for i in range(self.turns_layout.count() - 1)]
+            old_history = list(self.messages_history)
+            old_users = list(self.user_turn_widgets)
+            bar = self.scroll_area.verticalScrollBar()
+            anchor = next((w for w in old_widgets if w and w.mapTo(self.scroll_area.viewport(), w.rect().topLeft()).y() + w.height() > 0), None)
+            anchor_y = anchor.mapTo(self.scroll_area.viewport(), anchor.rect().topLeft()).y() if anchor else 0
+            self._history_prepending = True
+            self._auto_scroll_to_bottom = False
+            try:
+                self.messages_history = []
+                self.user_turn_widgets = []
+                for message in payload['messages']:
+                    self._render_saved_message(message)
+                old_set = set(old_widgets)
+                new_widgets = [self.turns_layout.itemAt(i).widget() for i in range(self.turns_layout.count() - 1)
+                               if self.turns_layout.itemAt(i).widget() not in old_set]
+                # Detach the entire new page before inserting it. Qt changes indexes
+                # after each remove/insert, so iterating a moving suffix is unsafe.
+                for widget in new_widgets:
+                    self.turns_layout.removeWidget(widget)
+                for index, widget in enumerate(new_widgets):
+                    self.turns_layout.insertWidget(index, widget)
+                if self._generation_insert_index is not None:
+                    self._generation_insert_index += len(new_widgets)
+                self.messages_history.extend(old_history)
+                self.user_turn_widgets.extend(old_users)
+                self._history_before = payload.get('page', {}).get('before', 0)
+                if 'timeline' in payload:
+                    self.timeline_rail.set_history_markers(payload['timeline'])
+                self._history_anchor = (payload['messages'][0].additional_kwargs.get('chat_id') if payload['messages'] else self._history_anchor)
+                self.turns_layout.invalidate()
+                self.turns_layout.activate()
+                if anchor:
+                    bar.setValue(bar.value() + anchor.mapTo(self.scroll_area.viewport(), anchor.rect().topLeft()).y() - anchor_y)
+                self.timeline_rail.update_turns(self.user_turn_widgets)
+                self.message_selection._turns_key = None
+                self.chat_references.refresh()
+            finally:
+                self._history_prepending = False
     def load_older_messages(self):
         if self._history_before <= 0 or self._history_fetching or self._history_prepending or self._session_loading or not self.current_session_id:
             return

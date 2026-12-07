@@ -440,6 +440,10 @@ class Installer:
                 state = create(self.root, state, desktop=shortcuts)
                 # Switch the active version only after all preparation succeeded.
                 layout.write_json(self.root / 'installation.json', state)
+                from .web_search_settings import browser_executable, browser_root, seed_browser
+                components = pending.get('components') or self.state().get('components') or []
+                installed = browser_executable(browser_root(self.root, pending)) if 'browser' in components else None
+                seed_browser(self.root, installed, enable=True if installed else None)
             except BaseException:
                 if backup:
                     restore_backup(self.root, backup)

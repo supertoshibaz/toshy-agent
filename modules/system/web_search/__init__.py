@@ -202,11 +202,22 @@ class ReadUrlTool(WebSourceTool):
                         + "System: Unable to read page.\n"
                         + page.status_text()
                     )
+            from .full_page import authorized_page_text
+            from core.context import get_execution_context
+            context = get_execution_context()
+            full = await authorized_page_text(page, memory_manager)
+            if context.full_web_pages and full.startswith('USER-AUTHORIZED FULL PAGE TEXT:'):
+                return _status(page.code) + full + page.status_text()
             identity = await memory_manager.save_temp_data(
                 content=page.storage_text, source=page.url
             )
-            from .full_page import authorized_page_text
-            full = await authorized_page_text(page, memory_manager)
+            if context.full_web_pages:
+                return (
+                    _status(page.code)
+                    + full
+                    + f"System: full page did not fit in context; page saved to temporary memory ID: {identity}. Use search_temp_memory to inspect it.\n"
+                    + page.status_text()
+                )
             return (
                 _status(page.code)
                 + full

@@ -1,4 +1,4 @@
-"""Message selection, clipboard export, and core-owned history moves."""
+"""Message selection, clipboard export, and copy-only message forwarding."""
 from ui.themes.manager import theme_manager
 from ui.i18n import bind_caption, tr, set_text
 from ui.styles.binding import apply_style
@@ -297,22 +297,37 @@ class MessageSelection(QObject):
         apply_style(self.count, 'color:@text.primary@; font-size:12px; background:transparent; border:none;')
         rows.addWidget(self.count)
         rows.addStretch()
+        # Keep the toolbar visible briefly after a copy so the checkmark is seen.
+        self._copy_close_timer = QTimer(self)
+        self._copy_close_timer.setSingleShot(True)
+        self._copy_close_timer.setTimerType(Qt.PreciseTimer)
+        self._copy_close_timer.setInterval(1200)
+        self._copy_close_timer.timeout.connect(self.cancel)
+        self._copy_feedbacks = []
         self.action_buttons = []
         for label, tip, action in [
             ('⌫', tr('ui.caption.d6d2df36a346'), self.delete),
             ('T', tr('ui.caption.a47a1d8180ba'), lambda: self.copy(False)),
             ('MD', tr('ui.caption.2db79192be44'), lambda: self.copy(True)),
-            ('↗', tr('ui.caption.a2d9295bbe67'), self.choose_branch),
-            ('▣', tr('ui.caption.011a08061892'), self.choose_session),
+            ('⬆', tr('ui.caption.forward_selection_b47e2c9a0d13'), self.forward_selection),
             ('×', tr('ui.caption.5799e216af56'), self.cancel),
         ]:
             button = QToolButton(self.toolbar)
             from ui.icons import set_icon
-            set_icon(button, {'⌫':'delete', 'T':'document', 'MD':'markdown', '↗':'branch', '▣':'forward', '×':'close'}[label], size=18); bind_caption(button, tip, setter='setToolTip'); button.setCursor(Qt.PointingHandCursor)
+            set_icon(button, {'⌫':'delete', 'T':'document', 'MD':'markdown', '⬆':'forward', '×':'close'}[label], size=18); bind_caption(button, tip, setter='setToolTip'); button.setCursor(Qt.PointingHandCursor)
             bind_caption(button, tip, setter='setAccessibleName')
             from ui.views.chat_references import square_button
             square_button(button, 32)
-            button.clicked.connect(action)
+            if label in ('T', 'MD'):
+                from ui.widgets.copy_feedback import CopyFeedback
+                feedback = CopyFeedback(
+                    button, idle_icon={'T': 'document', 'MD': 'markdown'}[label], icon_size=18,
+                    idle_tooltip=lambda b=button, t=tip: bind_caption(b, t, setter='setToolTip'),
+                    interval=1200)
+                button.clicked.connect(feedback.wrap(action))
+                self._copy_feedbacks.append(feedback)
+            else:
+                button.clicked.connect(action)
             rows.addWidget(button)
             self.action_buttons.append(button)
         # Оба режима занимают одно место и одну геометрию в компоновке.
@@ -506,6 +521,9 @@ class MessageSelection(QObject):
     def cancel(self, force=False):
         if self.busy and not force:
             return
+        timer = getattr(self, '_copy_close_timer', None)
+        if timer is not None:
+            timer.stop()
         self.gutter.cancel_drag()
         self.revision += 1
         self.active = False
@@ -624,7 +642,9 @@ class MessageSelection(QObject):
             return
         QApplication.clipboard().setText('\n\n'.join(parts))
         if self.active:
-            self.cancel()
+            # Keep the toolbar visible so the checkmark is seen, then close.
+            # Repeated clicks restart the delay via start().
+            self._copy_close_timer.start()
 
     def can_change(self):
         if self.busy or not self.selected:
@@ -647,7 +667,7 @@ class MessageSelection(QObject):
                 return
             self.remove_turns(chosen)
             self.cancel()
-            self.chat._sync_session_to_disk()
+            self.chat._sync_session_to_disk(allow_truncate=True)
 
         from ui.views.chat_model_blocks import owner
         count = len({owner(turn) for turn in chosen})
@@ -671,22 +691,68 @@ class MessageSelection(QObject):
             turn.deleteLater()
         self.chat.timeline_rail.update_turns(self.chat.user_turn_widgets)
 
-    def choose_branch(self):
-        if self.can_change():
-            inline.text_input(self.chat, tr('ui.chat_selection.new_branch_selected_messages_only_bcc1'), '',
-                lambda name: self.move(self.chat.current_session_id, name, new_branch=True))
+    def _choose_destination(self, callback, title, anchor=None):
+        """Pick a receiving (session, branch) pair; a None session means a new chat."""
+        chat = self.chat
+        source, source_branch = chat.current_session_id, chat.current_branch
+        generation = chat._session_load_generation
+        def current():
+            return ((chat.current_session_id, chat.current_branch, chat._session_load_generation)
+                    == (source, source_branch, generation))
+        def pick_session(items):
+            if not current():
+                return
+            options = [(tr('ui.caption.2f8dd86c5b89'), None)] + [(identity, identity) for identity in items]
+            inline.choose_item(chat, title, options, pick_target, anchor=anchor)
+        def pick_target(target):
+            if not current():
+                return
+            if target is None:
+                callback(None, 'main')
+                return
+            def pick_branch(branches):
+                if not current():
+                    return
+                # Forwarding inside the same chat is only meaningful for another branch.
+                options = [(str(item.get('title') or item.get('name')), item.get('name'))
+                           for item in branches
+                           if not (target == source and item.get('name') == source_branch)]
+                options.append((tr('ui.caption.new_branch_here_f31a08c6d92b'), '__new__'))
+                inline.choose_item(chat, tr('ui.caption.pick_target_branch_c7e41d9a08b6'), options,
+                                   lambda value: self._branch_choice(target, value, callback))
+            chat.session_write_runner.submit(lambda: chat.session_manager.list_branches(target),
+                on_success=pick_branch, on_error=lambda error: chat._show_error_panel(str(error)))
+        chat.session_write_runner.submit(chat.session_manager.list_sessions, on_success=pick_session,
+            on_error=lambda error: chat._show_error_panel(tr('ui.caption.1f4f1a7df48b') + str(error)))
 
-    def choose_session(self):
+    def _branch_choice(self, target, value, callback):
+        chat = self.chat
+        if value != '__new__':
+            callback(target, value)
+            return
+        inline.text_input(chat, tr('ui.chat_selection.forward_branch_name_e5a2b7c90134'), '',
+            lambda name: self._create_branch_then(target, name, callback))
+
+    def _create_branch_then(self, target, name, callback):
+        chat = self.chat
+        def finish(result):
+            if not isValid(chat):
+                return
+            if not (result or {}).get('success'):
+                chat._show_error_panel(str((result or {}).get('message')
+                                           or tr('ui.caption.6a855749a97e')))
+                return
+            callback(target, result['branch'])
+        chat.session_write_runner.submit(
+            lambda: chat.session_manager.create_branch(target, name, source_branch='main'),
+            on_success=finish, on_error=lambda error: chat._show_error_panel(str(error)))
+
+    def forward_selection(self):
         if not self.can_change():
             return
-        source = self.chat.current_session_id
-        def show(items):
-            if not self.active or self.chat.current_session_id != source:
-                return
-            options = [(tr('ui.caption.1da83207fbe8'), None)] + [(identity, identity) for identity in items if identity != source]
-            inline.choose_item(self.chat, tr('ui.caption.8e7431ce1f39'), options, self.move)
-        self.chat.session_write_runner.submit(self.chat.session_manager.list_sessions,
-            on_success=show, on_error=lambda error: self.chat._show_error_panel(str(error)))
+        def start(target, dest_branch):
+            self._forward_selection_to(target, dest_branch)
+        self._choose_destination(start, tr('ui.caption.forward_selection_b47e2c9a0d13'))
 
     def forward_turn(self, turn):
         chat = self.chat
@@ -695,33 +761,27 @@ class MessageSelection(QObject):
         if chat.current_worker and chat.current_worker.isRunning():
             chat._show_error_panel(tr('ui.caption.18984f8dfa6a'))
             return
-        source, branch = chat.current_session_id, chat.current_branch
-        generation = chat._session_load_generation
-        def choose(items):
-            if ((chat.current_session_id, chat.current_branch, chat._session_load_generation) != (source, branch, generation)
-                    or turn not in self.turns()):
-                return
-            options = [(tr('ui.caption.2f8dd86c5b89'), None)] + [(identity, identity) for identity in items if identity != source]
-            inline.choose_item(chat, tr('ui.caption.54363bd6bd68'), options,
-                               lambda target: self._forward_to(turn, target, source, branch, generation),
-                               anchor=turn.actions_bar.buttons['forward'])
-        chat.session_write_runner.submit(chat.session_manager.list_sessions, on_success=choose,
-            on_error=lambda error: chat._show_error_panel(tr('ui.caption.1f4f1a7df48b') + str(error)))
+        def start(target, dest_branch):
+            self._forward_to(turn, target, dest_branch)
+        self._choose_destination(start, tr('ui.caption.54363bd6bd68'),
+            anchor=turn.actions_bar.buttons['forward'])
 
-    def _forward_to(self, turn, destination, source, branch, generation):
+    def _forward_to(self, turn, destination, dest_branch):
         chat = self.chat
-        if (self.busy or turn not in self.turns()
-                or (chat.current_session_id, chat.current_branch, chat._session_load_generation) != (source, branch, generation)):
+        if self.busy or turn not in self.turns() or not chat.current_session_id:
             return
         if chat.current_worker and chat.current_worker.isRunning():
             chat._show_error_panel(tr('ui.caption.18984f8dfa6a'))
             return
+        source, branch = chat.current_session_id, chat.current_branch
+        generation = chat._session_load_generation
         snapshot, _ = chat._snapshot_turn_messages(include_prefix=True)
         from ui.views.chat_model_blocks import members
         selected, _ = chat._snapshot_turn_messages(members(turn))
         if not selected:
             return
-        chat._sync_session_to_disk()
+        # Forwarding is a copy: the source history stays on disk untouched,
+        # so no truncating sync is needed before the transfer.
         self.busy = True
         chat.turns_container.setEnabled(False)
         project_id = app_state.project_id or None
@@ -735,7 +795,7 @@ class MessageSelection(QObject):
                         folder_id=project_id)
                     target = created['session_id']
                 return chat.session_manager.forward_messages(source, branch=branch, snapshot=snapshot,
-                    selected=selected, destination_session=target)
+                    selected=selected, destination_session=target, destination_branch=dest_branch)
             except Exception:
                 if created is not None:
                     try:
@@ -750,12 +810,7 @@ class MessageSelection(QObject):
                 return
             self.busy = False
             chat.turns_container.setEnabled(True)
-            cached = chat._session_cache.get((result.get('session_id'), result.get('branch', 'main')))
-            if cached:
-                cached['stale'] = True
-            event_bus.sessions_updated.emit()
-            if (chat.current_session_id, chat.current_branch, chat._session_load_generation) == (source, branch, generation) and chat.isVisible():
-                inline.notice(chat, tr('ui.chat_selection.message_forwarded_2cd1'), tr('ui.caption.44f7f58155af') + result['session_id'] + '».')
+            self._announce_forward(result, source, branch, generation)
         def fail(error):
             if isValid(chat):
                 self.busy = False
@@ -763,46 +818,41 @@ class MessageSelection(QObject):
                 chat._show_error_panel(tr('ui.caption.6a855749a97e') + str(error))
         chat.session_write_runner.submit(transfer, on_success=finish, on_error=fail)
 
-    def move(self, destination=None, branch='main', new_branch=False):
-        if not self.can_change():
-            return
+    def _forward_selection_to(self, destination, dest_branch):
         chat = self.chat
-        source, source_branch = chat.current_session_id, chat.current_branch
-        revision = self.revision
+        if self.busy or not self.selected or not chat.current_session_id:
+            return
+        if chat.current_worker and chat.current_worker.isRunning():
+            chat._show_error_panel(tr('ui.caption.18984f8dfa6a'))
+            return
+        source, branch = chat.current_session_id, chat.current_branch
+        generation = chat._session_load_generation
         chosen = set(self.selected)
-        rows = self.turns()
-        snapshot, _ = chat._snapshot_turn_messages(rows, include_prefix=True)
-        selected, _ = chat._snapshot_turn_messages([turn for turn in rows if turn in chosen])
-        remaining, history = chat._snapshot_turn_messages([turn for turn in rows if turn not in chosen], include_prefix=True)
-        # Queue a current snapshot before the checked move on the same serial
-        # runner. The core rejects a stale source or a running destination.
-        chat._sync_session_to_disk()
+        snapshot, _ = chat._snapshot_turn_messages(include_prefix=True)
+        selected, _ = chat._snapshot_turn_messages([turn for turn in self.turns() if turn in chosen])
+        if not selected:
+            return
+        # Forwarding is a copy: no truncating sync, and the selection stays intact.
         self.busy = True
         self.toolbar.setEnabled(False)
         chat.turns_container.setEnabled(False)
         project_id = app_state.project_id or None
         def transfer():
-            target = destination
-            created = None
+            target, created = destination, None
             try:
                 if target is None:
-                    _, metadata, _ = chat.session_manager.load_session(source, branch=source_branch)
-                    keys = {'temp_memory_mode', 'limit_ranking', 'include_thoughts_in_context', 'active_tags', 'workspace_root'}
-                    new_metadata = {key: value for key, value in metadata.items() if key in keys}
-                    new_metadata['include_thoughts_in_context'] = True
-                    created = chat.session_manager.create_session(new_metadata,
+                    _, metadata, _ = chat.session_manager.load_session(source, branch=branch)
+                    keys = {'temp_memory_mode', 'limit_ranking', 'include_thoughts_in_context', 'workspace_root'}
+                    created = chat.session_manager.create_session({key: value for key, value in metadata.items() if key in keys},
                         folder_id=project_id)
                     target = created['session_id']
-                return chat.session_manager.move_selection(source, branch=source_branch, snapshot=snapshot,
-                    selected=selected, remaining=remaining, destination_session=target,
-                    destination_branch=branch, new_branch=new_branch)
+                return chat.session_manager.forward_messages(source, branch=branch, snapshot=snapshot,
+                    selected=selected, destination_session=target, destination_branch=dest_branch)
             except Exception:
                 if created is not None:
                     try:
-                        messages, _, _ = chat.session_manager.load_session(created['session_id'], branch='main')
-                        # A lost HTTP response can follow a committed move.
-                        # Never delete a destination that already has messages.
-                        if not messages:
+                        history, _, _ = chat.session_manager.load_session(created['session_id'], branch='main')
+                        if not history:
                             chat.session_manager.delete_session(created['session_id'])
                     except Exception:
                         pass
@@ -813,20 +863,25 @@ class MessageSelection(QObject):
             self.busy = False
             self.toolbar.setEnabled(True)
             chat.turns_container.setEnabled(True)
-            if (chat.current_session_id, chat.current_branch) == (source, source_branch) and self.revision == revision:
-                self.remove_turns(chosen)
-                visible, chat.messages_history = chat._snapshot_turn_messages()
-                chat._history_anchor = visible[0].additional_kwargs.get('chat_id') if visible else None
-                self.cancel()
-            cached = chat._session_cache.get((result.get('session_id'), result.get('branch', 'main')))
-            if cached:
-                cached['stale'] = True
-            event_bus.sessions_updated.emit()
+            self._announce_forward(result, source, branch, generation)
         def fail(error):
-            if not isValid(chat):
-                return
-            self.busy = False
-            self.toolbar.setEnabled(True)
-            chat.turns_container.setEnabled(True)
-            chat._show_error_panel(tr('ui.caption.af3c8b07b6a6') + str(error))
+            if isValid(chat):
+                self.busy = False
+                self.toolbar.setEnabled(True)
+                chat.turns_container.setEnabled(True)
+                chat._show_error_panel(tr('ui.caption.6a855749a97e') + str(error))
         chat.session_write_runner.submit(transfer, on_success=finish, on_error=fail)
+
+    def _announce_forward(self, result, source, branch, generation):
+        chat = self.chat
+        cached = chat._session_cache.get((result.get('session_id'), result.get('branch', 'main')))
+        if cached:
+            cached['stale'] = True
+        event_bus.sessions_updated.emit()
+        if ((chat.current_session_id, chat.current_branch, chat._session_load_generation)
+                == (source, branch, generation) and chat.isVisible()):
+            label = tr('ui.caption.44f7f58155af') + result['session_id'] + '»'
+            if result.get('branch') and result['branch'] != 'main':
+                label += ' / ' + result['branch']
+            inline.notice(chat, tr('ui.chat_selection.message_forwarded_2cd1'), label + '.')
+

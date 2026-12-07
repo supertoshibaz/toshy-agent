@@ -8,6 +8,7 @@ import json
 from core.security import auth_headers, load_or_create_core_token
 from ui.core_bridge.async_runner import AsyncRunner
 from ui.core_bridge.process_manager import core_process
+from ui.core_bridge.errors import describe_core_error
 from ui.event_bus import event_bus
 
 class PipelineSelector(QPushButton):
@@ -63,7 +64,7 @@ class PipelineSelector(QPushButton):
                 self.show_menu()
         def failed(error):
             if generation == self._catalog_generation and session == (self.session_id, self.branch):
-                bind_caption(self, str(error), setter='setToolTip')
+                bind_caption(self, describe_core_error(error), setter='setToolTip')
         self.runner.submit(lambda: self.fetch(*session), loaded, failed)
 
     def open_menu(self):
@@ -143,7 +144,7 @@ class PipelinePauseDialog(ContextMenu):
                     json={'action': action, 'values': values}, headers=auth_headers(load_or_create_core_token()))
                 response.raise_for_status(); return response.json()
         def failed(exc):
-            self.set_error(exc)
+            self.set_error(describe_core_error(exc))
             for button in self.buttons:
                 button.setEnabled(True)
         self.runner.submit(request, self._resumed, failed)

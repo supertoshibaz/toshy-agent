@@ -137,17 +137,22 @@ class QuoteSelectionSession(QObject):
         self._syncing = True
         edit = self.input.textCursor()
         edit.beginEditBlock()
+        last_uid = None
         try:
             for obj in old:
                 if (obj["start"], obj["end"]) not in intervals:
                     self.input.remove_quote(obj["uid"])
             for a, b in intervals:
                 if (a, b) not in unchanged:
-                    self.input.add_quote(utf16_slice(source, a, b),
-                                         target=references.pending["target"], source=key, start=a, end=b)
+                    last_uid = self.input.add_quote(utf16_slice(source, a, b),
+                                         target=references.pending["target"], source=key, start=a, end=b,
+                                         reveal=False)
         finally:
             edit.endEditBlock()
             self._syncing = False
+        # Reveal only the last inserted quote, once, against settled geometry.
+        if last_uid:
+            self.input._reveal_quote(last_uid)
         # Hide the transient native selection; all persistent ranges stay visible.
         if isinstance(widget, QLabel):
             widget.setSelection(0, 0)

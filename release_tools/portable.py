@@ -392,6 +392,9 @@ def activate(engine, *, shortcuts=True, wait_for_startup=False):
             state = create(root, state, desktop=shortcuts)
             (root / '.complete').touch()
             layout.write_json(root / 'installation.json', state)
+            from .web_search_settings import browser_executable, browser_root, seed_browser
+            installed = browser_executable(browser_root(root, info)) if 'browser' in state.get('components', []) else None
+            seed_browser(root, installed, enable=True if installed else None)
             (work / 'environment-recovery.json').unlink(missing_ok=True)
         except BaseException:
             undo_activation(engine)

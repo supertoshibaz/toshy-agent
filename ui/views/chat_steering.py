@@ -61,7 +61,6 @@ def send_update(chat):
         chat.input_controls.skills.selected.difference_update(skills)
         chat.input_controls.skills.populate()
         chat.input_controls.skills.changed.emit()
-        chat.input_controls.full_web_action.setChecked(False)
     def failed(error):
         finish()
         if run_key == chat._current_run_key():
@@ -90,7 +89,7 @@ def render_update(chat, event, run_id):
     turn.delete_requested.connect(chat._on_turn_delete_requested)
     turn.retry_requested.connect(chat._on_turn_retry_requested)
     turn.create_branch_requested.connect(chat._on_create_branch_from_turn)
-    turn.content_edited.connect(chat._sync_session_to_disk)
+    turn.content_edited.connect(lambda: chat._sync_session_to_disk(allow_truncate=True))
     turn._steering_run_id = run_id
     turn._steering_message = event['message']
     bind_caption(turn, tr('ui.chat_steering.update_sent_to_the_model_a0d3') if event.get('applied') else tr('ui.caption.4dbeaf73db00'), setter='setToolTip')

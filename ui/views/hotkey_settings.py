@@ -17,12 +17,10 @@ class HotkeySettingsPage(SettingsPage):
         self.add_row(SettingRow(tr('hotkeys.send_message'), tr('hotkeys.send_description'), self.send_key, parent=self))
         controls = QWidget(self)
         row = QHBoxLayout(controls); row.setContentsMargins(0, 0, 0, 0)
-        self.save_button = localize(QPushButton(controls), 'common.save')
         self.reset_button = localize(QPushButton(controls), 'hotkeys.restore_default')
-        row.addWidget(self.save_button); row.addWidget(self.reset_button); row.addStretch()
+        row.addWidget(self.reset_button); row.addStretch()
         self.rows_layout.addWidget(controls)
         self.status = QLabel(self); self.status.setWordWrap(True); self.rows_layout.addWidget(self.status)
-        self.save_button.clicked.connect(self.save)
         self.reset_button.clicked.connect(self.reset)
         self.send_key.keySequenceChanged.connect(self.validate)
 
@@ -31,11 +29,10 @@ class HotkeySettingsPage(SettingsPage):
             normalize(self.send_key.keySequence())
         except ValueError:
             self.status.show()
-            self.save_button.setEnabled(False)
             bind_caption(self.status, tr('hotkeys.choose_key'))
         else:
-            self.save_button.setEnabled(True)
             self.status.hide()
+            self.save()
 
     def save(self):
         self.status.show()
@@ -48,4 +45,3 @@ class HotkeySettingsPage(SettingsPage):
 
     def reset(self):
         self.send_key.setKeySequence(QKeySequence('Ctrl+Return'))
-        self.save()

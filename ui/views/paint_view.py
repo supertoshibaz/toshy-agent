@@ -825,6 +825,13 @@ class PaintView(QWidget):
                 else None
             )
         )
+        canvas.temporary_tool_changed.connect(
+            lambda name, d=document: (
+                self.tools.controls.preview_tool(name)
+                if d is self.current_document()
+                else None
+            )
+        )
         self.stack.addWidget(canvas)
         self.tab_bar.blockSignals(True)
         index = self.tab_bar.addTab(title)

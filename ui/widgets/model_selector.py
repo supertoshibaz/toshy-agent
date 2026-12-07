@@ -34,8 +34,35 @@ class ModelSelector(QPushButton):
         self.selected = str(identity or '')
         self.refresh()
 
+    def _valid_ids(self):
+        return {item.get('id') for item in self.settings.get('connections', [])}
+
+    def _normalized_identity(self):
+        valid = self._valid_ids()
+        if self.selected and self.selected in valid:
+            return self.selected
+        default = str(self.settings.get('selected') or '')
+        return default if default in valid else ''
+
+    def _display_text(self, identity):
+        record = next((item for item in self.settings.get('connections', []) if item.get('id') == identity), None)
+        if record:
+            name = record.get('name') or record.get('model') or tr('ui.caption.359497aff53e')
+            return str(record.get('model') or name), (
+                name + '\n' + str(record.get('model') or '') + '\n'
+                + str(record.get('base_url') or '') + tr('ui.caption.ab3d6bf6f7ac'))
+        return tr('ui.caption.2b2f98487f09'), (
+            tr('ui.caption.ab174087f0e6') if identity else tr('ui.caption.5937ff70bb48'))
+
     def resolved_profile_id(self):
-        return self.selected or str(self.settings.get('selected') or '')
+        identity = self._normalized_identity()
+        if identity == self.selected:
+            return self.selected
+        self.selected = identity
+        display, tooltip = self._display_text(identity)
+        self._display_emitted = True
+        self.display_changed.emit(display, tooltip)
+        return identity
 
     def profile_fingerprint(self, identity):
         from core.model_connections import ModelConnection
@@ -55,6 +82,7 @@ class ModelSelector(QPushButton):
             bind_caption(self, str(error), setter='setToolTip')
             self.display_changed.emit(tr('ui.caption.2d953dfbc566'), self.toolTip())
             return
+        self._display_emitted = False
         identity = self.resolved_profile_id()
         record = next((item for item in self.settings['connections'] if item.get('id') == identity), None)
         if record:
@@ -62,11 +90,13 @@ class ModelSelector(QPushButton):
             set_text(self, 'ui.model_selector.api_c8e5')
             bind_caption(self, name + '\n' + str(record.get('model') or '') + '\n' +
                            str(record.get('base_url') or '') + tr('ui.caption.ab3d6bf6f7ac'), setter='setToolTip')
-            self.display_changed.emit(str(record.get('model') or name), self.toolTip())
+            if not self._display_emitted:
+                self.display_changed.emit(str(record.get('model') or name), self.toolTip())
         else:
             set_text(self, 'ui.model_selector.api_c8e5')
             bind_caption(self, tr('ui.caption.ab174087f0e6') if identity else tr('ui.caption.5937ff70bb48'), setter='setToolTip')
-            self.display_changed.emit(tr('ui.caption.2b2f98487f09'), self.toolTip())
+            if not self._display_emitted:
+                self.display_changed.emit(tr('ui.caption.2b2f98487f09'), self.toolTip())
 
     def open_menu(self):
         self.refresh()
@@ -79,15 +109,26 @@ class ModelSelector(QPushButton):
         records = self.settings.get('connections') or []
         default_id = self.settings.get('selected')
         default = next((item for item in records if item.get('id') == default_id), None)
+
+        # Build the group model first, then drop every empty group. A section
+        # that ends up empty must not be drawn at all: neither its title nor a
+        # bare separator line. addSection() paints a bare 1px line via the
+        # global QMenu::separator rule, so it is not used; only real separators
+        # between non-empty blocks are emitted (no leading/trailing/double one).
+        groups = []
+        for mode, title in [('local', tr('ui.caption.7af077d5ab0f')), ('api', tr('ui.caption.b96113342100'))]:
+            group = [item for item in records if item.get('mode', 'api') == mode]
+            if group:
+                groups.append(group)
+
+        rendered = 0  # number of blocks already placed in the menu
         if default:
             action = add_caption_action(self.menu, 'addAction', tr('ui.caption.d177bbd879be') + (default.get('name') or tr('ui.caption.359497aff53e')).replace('&', '&&'))
             action.triggered.connect(lambda checked=False: self.choose(default['id']))
-            self.menu.addSeparator()
-        for mode, title in [('local', tr('ui.caption.7af077d5ab0f')), ('api', tr('ui.caption.b96113342100'))]:
-            group = [item for item in records if item.get('mode', 'api') == mode]
-            if not group:
-                continue
-            add_caption_action(self.menu, 'addSection', title)
+            rendered += 1
+        for group in groups:
+            if rendered:
+                self.menu.addSeparator()
             for record in group:
                 identity = record['id']
                 name = record.get('name') or record.get('model') or tr('ui.caption.359497aff53e')
@@ -96,6 +137,7 @@ class ModelSelector(QPushButton):
                 action.setChecked(identity == self.resolved_profile_id())
                 bind_caption(action, str(record.get('model') or '') + '\n' + str(record.get('base_url') or ''), setter='setToolTip')
                 action.triggered.connect(lambda checked=False, identity=identity: self.choose(identity))
+            rendered += 1
         if not records:
             localize(add_caption_action(self.menu, 'addAction', 'Создайте профиль в Startup → API'), 'ui.model_selector.create_a_profile_in_startup_api_2f52').setEnabled(False)
         self.menu.ensurePolished()

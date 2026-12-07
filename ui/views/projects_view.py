@@ -18,6 +18,7 @@ from ui.widgets.dialogs import MessageBox as QMessageBox
 from ui.core_bridge import SessionApiClient, core_process
 from ui.core_bridge.async_runner import AsyncRunner
 from ui.event_bus import event_bus
+from ui.app_state import app_state
 from ui.widgets.passive_splitter import PassiveSplitter as QSplitter
 from shiboken6 import isValid
 from ui.qt_deferred import defer
@@ -268,8 +269,9 @@ class SettingsEditor(QWidget):
         layout.addWidget(self.modules_box)
 
         self.save_btn = localize(QPushButton('', self), 'ui.settings.save_b4d3')
+        self.save_btn.setMinimumSize(112, 36)
         self.save_btn.clicked.connect(self._emit_save)
-        layout.addWidget(self.save_btn, 0, Qt.AlignRight)
+        layout.addWidget(self.save_btn, 0, Qt.AlignLeft)
         layout.addStretch(1)
 
     def set_workspace_editable(self, enabled):
@@ -479,31 +481,51 @@ class SessionOverview(QScrollArea):
     def _clear(self):
         self._dispose_layout(self.layout)
 
+    def _section_frame(self):
+        frame = QFrame(self.body)
+        frame.setObjectName("ProjectOverviewSection")
+        frame.setAttribute(Qt.WA_StyledBackground, True)
+        apply_style(frame,
+            "QFrame#ProjectOverviewSection {background:@background.panel@; border:none; border-radius:8px;}")
+        content = QVBoxLayout(frame)
+        content.setContentsMargins(12, 12, 12, 12)
+        content.setSpacing(9)
+        self.layout.addWidget(frame)
+        return content
+
+    @staticmethod
+    def _entry_frame(parent):
+        frame = QFrame(parent)
+        frame.setObjectName("ProjectOverviewEntry")
+        frame.setAttribute(Qt.WA_StyledBackground, True)
+        apply_style(frame,
+            "QFrame#ProjectOverviewEntry {background:@background.surface@; border:none; border-radius:6px;}")
+        return frame
+
     def _section(self, title: str, value: Any):
+        section = self._section_frame()
         title_label = bind_caption(QLabel('', self.body), title)
         apply_style(title_label, "font-weight:600; color:@text.primary@;")
-        self.layout.addWidget(title_label)
-        if isinstance(value, list):
-            if not value:
-                value = ["—"]
-            for entry in value:
-                if isinstance(entry, dict):
-                    status = str(entry.get("status") or "").strip()
-                    text = str(entry.get("title") or entry.get("text") or entry)
-                    prefix = f"[{status}] " if status else ""
-                    line = bind_caption(QLabel('', self.body), f"• {prefix}{text}")
-                else:
-                    line = bind_caption(QLabel('', self.body), f"• {entry}")
-                line.setWordWrap(True)
-                line.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                self.layout.addWidget(line)
-        else:
-            label = QLabel(str(value or "—"), self.body)
+        section.addWidget(title_label)
+        entries = (value or ["—"]) if isinstance(value, list) else [value or "—"]
+        for entry in entries:
+            if isinstance(entry, dict):
+                status = str(entry.get("status") or "").strip()
+                text = str(entry.get("title") or entry.get("text") or entry)
+                display = f"[{status}] {text}" if status else text
+            else:
+                display = str(entry)
+            card = self._entry_frame(self.body)
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(10, 9, 10, 9)
+            label = QLabel(display, card)
             label.setWordWrap(True)
             label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            self.layout.addWidget(label)
+            card_layout.addWidget(label)
+            section.addWidget(card)
 
     def _render_tasks(self, tasks: List[Dict[str, Any]]):
+        section = self._section_frame()
         header = QHBoxLayout()
         title = localize(QLabel('', self.body), 'ui.projects_view.tasks_03cc')
         apply_style(title, "font-weight:600; color:@text.primary@;")
@@ -522,7 +544,7 @@ class SessionOverview(QScrollArea):
         header.addWidget(add_btn)
         header.addWidget(send_btn)
         header.addWidget(update_btn)
-        self.layout.addLayout(header)
+        section.addLayout(header)
 
         add_btn.clicked.connect(
             lambda _checked=False: self.task_add_requested.emit(self._session_id, "")
@@ -539,17 +561,20 @@ class SessionOverview(QScrollArea):
         )
 
         if not tasks:
-            empty = localize(QLabel('', self.body), 'ui.projects_view.the_task_list_is_empty_96f1')
+            card = self._entry_frame(self.body)
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(10, 9, 10, 9)
+            empty = localize(QLabel('', card), 'ui.projects_view.the_task_list_is_empty_96f1')
             apply_style(empty, "color:@text.disabled@;")
-            self.layout.addWidget(empty)
+            card_layout.addWidget(empty)
+            section.addWidget(card)
             return
 
         for task in tasks:
             task_id = str(task.get("id") or "")
-            row = QFrame(self.body)
-            row.setObjectName("ProjectTaskRow")
+            row = self._entry_frame(self.body)
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(8, 6, 8, 6)
+            row_layout.setContentsMargins(10, 8, 10, 8)
             row_layout.setSpacing(8)
 
             id_label = QLabel(task_id, row)
@@ -571,7 +596,7 @@ class SessionOverview(QScrollArea):
             row_layout.addWidget(text_edit, 1)
             row_layout.addWidget(status_combo)
             row_layout.addWidget(delete_btn)
-            self.layout.addWidget(row)
+            section.addWidget(row)
 
             original_text = str(task.get("text") or "").replace("\u200b", "").strip()
 
@@ -641,7 +666,7 @@ class SessionOverview(QScrollArea):
         self._session_id = session_id
         self._active_branch = active_branch
 
-        heading_text = str(session.get('title') or self._session_id)
+        heading_text = str(session.get('title') or app_state.display_session(session_id))
         if branch_info and self._active_branch != "main":
             heading_text += f" / {branch_info.get('title') or self._active_branch}"
         heading = QLabel(heading_text, self.body)
@@ -740,8 +765,6 @@ class ProjectsView(QWidget):
 
         self.tree = ProjectTree(left)
         apply_style(self.tree,'QTreeWidget#ProjectsTree {background:@background.surface@;color:@text.primary@;border:1px solid @border.subtle@;border-radius:6px;padding:3px;} QTreeWidget#ProjectsTree::item {border:0;}')
-        from ui.generation_status import install_session_status
-        install_session_status(self.tree)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         from ui.widgets.project_tree import ProjectTreeRules
         self.project_tree = ProjectTreeRules(self.tree, self.new_session_btn, exclusive=False)
@@ -817,8 +840,9 @@ class ProjectsView(QWidget):
         self.new_session_btn.clicked.connect(self._create_session)
         self.tree.itemSelectionChanged.connect(self._selection_changed)
         self.tree.itemDoubleClicked.connect(self._begin_rename)
-        from ui.widgets.commit_on_outside import OutsideCommitDelegate
-        self.tree.setItemDelegate(OutsideCommitDelegate(self.tree))
+        # Один композитный делегат: индикаторы статуса/метки и переименование.
+        from ui.generation_status import SessionStatusCommitDelegate
+        self.tree.setItemDelegate(SessionStatusCommitDelegate(self.tree))
         self.tree.itemChanged.connect(self._item_changed)
         self.tree.customContextMenuRequested.connect(self._context_menu)
         self.tree.move_requested.connect(self._move_entity)
@@ -1055,6 +1079,25 @@ class ProjectsView(QWidget):
             self.tree.blockSignals(previous_signal_state)
             self._rebuilding = False
 
+    def _find_tree_item(self, data: Dict[str, Any]) -> Optional[QTreeWidgetItem]:
+        """Ищет элемент заново по снимку data после блокирующего меню."""
+        if not isinstance(data, dict):
+            return None
+        wanted_type, wanted_id = data.get("type"), data.get("id")
+        root = self.tree.invisibleRootItem()
+        stack = [root.child(index) for index in range(root.childCount())]
+        while stack:
+            candidate = stack.pop()
+            try:
+                candidate_data = candidate.data(0, Qt.UserRole) or {}
+                children = [candidate.child(index) for index in range(candidate.childCount())]
+            except RuntimeError:
+                continue
+            if candidate_data.get("type") == wanted_type and candidate_data.get("id") == wanted_id:
+                return candidate
+            stack.extend(children)
+        return None
+
     def _select_entity(self, entity_type: Optional[str], entity_id: Optional[str]):
         if not entity_type or not entity_id:
             return
@@ -1139,7 +1182,7 @@ class ProjectsView(QWidget):
             if effective_modules is None:
                 effective_modules = [str(item.get("name")) for item in self.modules if item.get("enabled")]
             self.session_editor.load(
-                self._selected_id,
+                app_state.display_session(self._selected_id),
                 settings,
                 self.modules,
                 effective_modules,
@@ -1255,6 +1298,11 @@ class ProjectsView(QWidget):
             event_bus.sessions_updated.emit()
         def failed(error):
             self.setEnabled(True)
+            text = str(error or '').lower()
+            if 'идёт генерация' in text or '409' in text:
+                QMessageBox.warning(self, tr('ui.projects_view.projects_04e2'),
+                                    tr('ui.caption.7e5c2d8f41b6'))
+                return
             QMessageBox.warning(self, tr('ui.projects_view.projects_04e2'), str(error))
         self.async_runner.submit(action, done, failed)
 
@@ -1364,7 +1412,19 @@ class ProjectsView(QWidget):
 
         data = item.data(0, Qt.UserRole) or {}
         item_type = data.get("type")
+        if item_type not in {"folder", "session", "branch"}:
+            return
+        session_id = str(data.get("session_id") or data.get("id") or "")
+        branch = str(data.get("branch") or "main")
         rename = localize(add_caption_action(menu, 'addAction', "Rename"), 'ui.projects_view.rename_3064')
+        mark_set = mark_change = mark_remove = None
+        if item_type in {"session", "branch"}:
+            # Порядок пунктов: Rename → Create/Change/Remove mark → Delete.
+            if app_state.session_marks.get((session_id, branch)):
+                mark_change = localize(add_caption_action(menu, 'addAction', "Change mark"), 'ui.sessions_marks.change_mark')
+                mark_remove = localize(add_caption_action(menu, 'addAction', "Remove mark"), 'ui.sessions_marks.remove_mark')
+            else:
+                mark_set = localize(add_caption_action(menu, 'addAction', "Create mark"), 'ui.sessions_marks.create_mark')
         if item_type == "folder":
             new_sub = localize(add_caption_action(menu, 'addAction', "New subfolder"), 'ui.projects_view.new_subfolder_1f05')
             new_session = localize(add_caption_action(menu, 'addAction', "New session here"), 'ui.projects_view.new_session_here_5c08')
@@ -1372,18 +1432,27 @@ class ProjectsView(QWidget):
         elif item_type == "session":
             open_chat = localize(add_caption_action(menu, 'addAction', "Open in Chat"), 'ui.projects_view.open_in_chat_1d52')
             delete = localize(add_caption_action(menu, 'addAction', "Delete session"), 'ui.projects_view.delete_session_ba2b')
-        elif item_type == "branch":
+        else:
             open_chat = localize(add_caption_action(menu, 'addAction', "Open in Chat"), 'ui.projects_view.open_in_chat_1d52')
             delete = localize(add_caption_action(menu, 'addAction', "Delete branch"), 'ui.projects_view.delete_branch_1c3f')
-        else:
-            return
 
         chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
         if chosen == rename:
             if item_type == "branch":
                 self._rename_branch_from_tree(data)
             else:
-                self._rename_tree_item(item)
+                # Между открытием меню и выбором пункта дерево могли пересобрать:
+                # item уже может быть удалён, поэтому ищем его заново по снимку data.
+                target = self._find_tree_item(data)
+                if target is not None:
+                    self._rename_tree_item(target)
+            return
+
+        if chosen is not None and (chosen == mark_set or chosen == mark_change):
+            self._edit_mark(session_id, branch)
+            return
+        if chosen is not None and chosen == mark_remove:
+            event_bus.session_mark_clear_requested.emit(session_id, branch)
             return
 
         if item_type == "folder":
@@ -1411,19 +1480,33 @@ class ProjectsView(QWidget):
             return
 
         if item_type == "session":
-            if QMessageBox.question(self, tr('ui.projects_view.projects_04e2'), tr('ui.projects_view.delete_session_v0_5611', v0=session_id)) == QMessageBox.Yes:
+            if QMessageBox.question(self, tr('ui.projects_view.projects_04e2'), tr('ui.projects_view.delete_session_v0_5611', v0=app_state.display_session(session_id))) == QMessageBox.Yes:
                 self._selected_type = self._selected_id = None
                 self._submit(lambda: self.client.delete_session(session_id))
         else:
-            if QMessageBox.question(self, tr('ui.projects_view.projects_04e2'), tr('ui.projects_view.delete_branch_v0_7253', v0=branch)) == QMessageBox.Yes:
+            branch_title = app_state.branch_titles.get((session_id, branch), branch)
+            if QMessageBox.question(self, tr('ui.projects_view.projects_04e2'), tr('ui.projects_view.delete_branch_v0_7253', v0=branch_title)) == QMessageBox.Yes:
                 self._selected_type = self._selected_id = None
                 self._submit(lambda: self.client.delete_branch(session_id, branch))
+
+    def _edit_mark(self, session_id: str, branch: str):
+        """Метку ставит/меняет только шина; здесь только ввод текста."""
+        current = app_state.session_marks.get((session_id, branch), "")
+        text, ok = QInputDialog.getText(
+            self,
+            tr('ui.sessions_marks.dialog_title'),
+            tr('ui.sessions_marks.dialog_label'),
+            text=current,
+        )
+        text = str(text or '').strip()
+        if not ok or not text:
+            return
+        event_bus.session_mark_set_requested.emit(session_id, branch, text)
 
     def _rename_branch_from_tree(self, data: Dict[str, Any]):
         session_id = str(data.get("session_id") or "")
         old_branch = str(data.get("branch") or "")
-        from ui.app_state import app_state
-        old_title = app_state.branch_titles.get((session_id,old_branch),old_branch)
+        old_title = app_state.branch_titles.get((session_id, old_branch), old_branch)
         new_name, ok = QInputDialog.getText(self, tr('ui.projects_view.rename_branch_5af6'), tr('ui.projects_view.branch_name_bcb8'), text=old_title)
         if not ok or not new_name.strip() or new_name.strip() == old_title:
             return
@@ -1498,7 +1581,10 @@ class ProjectsView(QWidget):
         session_id = self._selected_id if self._selected_type == "session" else None
         if not session_id:
             return
-        name = payload.get("name") or session_id
+        # Поле имени показывает заголовок, поэтому переименование только при
+        # фактическом изменении текста пользователем.
+        current_name = app_state.display_session(session_id)
+        name = str(payload.get("name") or current_name).strip() or current_name
         settings = payload.get("settings") or {}
         memory_mode = "vector" if payload.get("memory_mode") == "vector" else "text"
         include_thoughts = bool(payload.get("include_thoughts_in_context", True))
@@ -1507,7 +1593,7 @@ class ProjectsView(QWidget):
         def action():
             current_id = session_id
             rename_result = None
-            if name != session_id:
+            if name != current_name:
                 rename_result = self.client.rename_session(session_id, name)
                 if not rename_result.get("success"):
                     return rename_result

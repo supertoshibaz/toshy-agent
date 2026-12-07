@@ -18,6 +18,19 @@ from ui.core_bridge.session_client import SessionApiClient
 from ui.event_bus import event_bus
 
 
+def _overlay_host(widget):
+    """Return the surface an overlay should be parented to.
+
+    The token/session panels are child overlays of the main window's central
+    widget, so their position is computed in that widget's coordinates and does
+    not depend on the windowing system (which ignores move() on Wayland).
+    """
+    window = widget.window()
+    central = getattr(window, 'centralWidget', None)
+    central = central() if callable(central) else None
+    return central if central is not None else window
+
+
 def compression_caption(data):
     message = str(data.get('message') or '')
     # Legacy core snapshots contain Russian progress captions. Translate them
@@ -53,9 +66,12 @@ def number(value):
 
 class _TokenUsagePopup(QFrame):
     def __init__(self, anchor):
-        # This panel contains controls; native tooltip windows may be dismissed
-        # on mouse press by Windows before the button receives its release.
-        super().__init__(anchor, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        # This panel contains interactive controls; it used to be a native tool
+        # window, but on Wayland that type ignores move() and the panel landed in
+        # the centre of the screen. It is now a child overlay positioned inside
+        # the main window, like SearchReplacePopup, so placement no longer depends
+        # on the windowing system.
+        super().__init__()
         self.anchor = anchor
         self._data = {}
         self._place_timer = QTimer(self)
@@ -65,9 +81,9 @@ class _TokenUsagePopup(QFrame):
         i18n.language_changed.connect(self._refresh_theme)
         watch_paint(self)
         self.setObjectName('TokenUsagePopup')
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_StyledBackground)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.hide()
         apply_style(self, '\n            QFrame#TokenUsagePopup {background:transparent;border:none;}\n            QLabel {background:transparent;border:none;color:@text.primary@;font-size:12px;}\n            QLabel#TokenUsagePopupTitle {font-size:14px;font-weight:600;}\n            QLabel#TokenUsagePopupCaption {color:@text.secondary@;font-size:11px;}\n            QFrame#TokenUsagePopupDivider {background:@background.surface@;border:none;}\n            QPushButton {background:@background.surface@;color:@text.primary@;border:1px solid @border.subtle@;border-radius:5px;padding:6px 10px;}\n            QPushButton:hover {background:@control.hover@;}\n            QPushButton:disabled {color:@text.disabled@;background:@background.surface@;border-color:@border.subtle@;}\n            QScrollArea, QScrollArea > QWidget > QWidget {background:transparent;border:none;}\n            QScrollBar:vertical {background:transparent;width:6px;margin:0;}\n            QScrollBar::handle:vertical {background:@text.disabled@;border-radius:3px;min-height:20px;}\n            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}\n            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {background:transparent;}\n        ')
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 14, 16, 14)
@@ -207,29 +223,41 @@ class _TokenUsagePopup(QFrame):
             self.place()
             self._place_timer.start(0)
 
-    @Slot()
-    def place(self):
-        available = self.anchor.screen().availableGeometry().adjusted(8, 8, -8, -8)
-        self.setFixedWidth(min(390, available.width()))
+    def measure(self, area=None):
+        if area is None:
+            area = _overlay_host(self.anchor).rect().adjusted(8, 8, -8, -8)
+        self.setFixedWidth(min(390, area.width()))
         margins = self.layout().contentsMargins()
-        body_width = max(1,self.width()-margins.left()-margins.right()-self.scroll.verticalScrollBar().sizeHint().width())
         # Reserve scrollbar width in both states; its appearance must not rewrap labels.
+        body_width = max(1, self.width() - margins.left() - margins.right() - self.scroll.verticalScrollBar().sizeHint().width())
         self.body.setFixedWidth(body_width)
         self.body.layout().activate()
-        height=self.body.layout().totalHeightForWidth(body_width)
-        if height < 0:height=self.body.layout().sizeHint().height()
-        height=max(1,height)
+        height = self.body.layout().totalHeightForWidth(body_width)
+        if height < 0:
+            height = self.body.layout().sizeHint().height()
+        height = max(1, height)
         self.body.setFixedHeight(height)
-        viewport_height=min(height,max(1,available.height()-margins.top()-margins.bottom()))
+        viewport_height = min(height, max(1, area.height() - margins.top() - margins.bottom()))
         self.scroll.setFixedHeight(viewport_height)
-        self.setFixedHeight(viewport_height+margins.top()+margins.bottom())
-        bottom = self.anchor.mapToGlobal(QPoint(self.anchor.width()//2, self.anchor.height()+6))
-        x = max(available.left(), min(bottom.x()-self.width()//2, available.right()-self.width()+1))
-        y = bottom.y()
-        if y+self.height()-1 > available.bottom():
-            y = self.anchor.mapToGlobal(QPoint(0, -6)).y()-self.height()
-        y = max(available.top(), min(y, available.bottom()-self.height()+1))
+        self.setFixedHeight(viewport_height + margins.top() + margins.bottom())
+        return QSize(self.width(), self.height())
+
+    @Slot()
+    def place(self):
+        host = _overlay_host(self.anchor)
+        if self.parentWidget() is not host:
+            self.setParent(host)
+        area = host.rect().adjusted(8, 8, -8, -8)
+        size = self.measure(area)
+        point = self.anchor.mapTo(host, QPoint(self.anchor.width() // 2, self.anchor.height() + 6))
+        x = point.x() - size.width() // 2
+        x = max(area.left(), min(x, area.right() - size.width() + 1))
+        y = point.y()
+        if y + size.height() - 1 > area.bottom():
+            y = self.anchor.mapTo(host, QPoint(0, -6)).y() - size.height()
+        y = max(area.top(), min(y, area.bottom() - size.height() + 1))
         self.move(x, y)
+        self.raise_()
 
     def enterEvent(self, event):
         self.anchor._hide_timer.stop()
@@ -405,8 +433,7 @@ class TokenUsageLabel(QLabel):
         if self._popup is None:
             self._popup = _TokenUsagePopup(self)
         self._popup.update_data(self.data)
-        self._popup.place()
-        return self._popup.size()
+        return self._popup.measure()
 
     def show_popup(self):
         self._hover_timer.stop()
@@ -416,6 +443,7 @@ class TokenUsageLabel(QLabel):
         self.refresh()
         self.popup_size()
         self._popup.show()
+        self._popup.place()
         self._popup.raise_()
 
     def hide_popup(self):

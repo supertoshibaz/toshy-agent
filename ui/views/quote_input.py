@@ -113,7 +113,7 @@ class InlineQuoteMixin:
                 text = text[:-1]
         return text
 
-    def add_quote(self, text, *, target, source=None, start=0, end=0):
+    def add_quote(self, text, *, target, source=None, start=0, end=0, reveal=True):
         data = {"uid": uuid.uuid4().hex, "text": text, "target": target,
                 "source": source, "start": start, "end": end,
                 "prefix_breaks": [], "suffix_breaks": []}
@@ -145,8 +145,43 @@ class InlineQuoteMixin:
         cursor.endEditBlock()
         self.setTextCursor(cursor)
         self.setCurrentCharFormat(QTextCharFormat())
-        self.ensureCursorVisible()
+        if reveal:
+            self._reveal_quote(data["uid"])
         return data["uid"]
+
+    def _reveal_quote(self, uid):
+        """Defer scrolling to a freshly inserted quote.
+
+        The quote object's height (lazy ``intrinsicSize``) and the composer's
+        fixed height (``textChanged`` -> ``_adjust_height``) are only final after
+        the layout settles, so ``ensureCursorVisible`` scrolls against stale
+        geometry. Two deferred passes reveal the quote once its viewport rect is
+        known (filled by ``QuoteObjectRenderer.drawObject``).
+        """
+        from ui.qt_deferred import defer
+        for delay in (0, 30):
+            defer(delay, self, lambda uid=uid: self._scroll_quote_into_view(uid))
+
+    def _scroll_quote_into_view(self, uid, _attempt=0):
+        from shiboken6 import isValid
+        from ui.qt_deferred import defer
+        if not isValid(self):
+            return
+        rect = self._quote_rects.get(uid)
+        if rect is None:
+            # Not painted yet; retry a bounded number of times.
+            if _attempt < 4:
+                defer(30, self, lambda: self._scroll_quote_into_view(uid, _attempt + 1))
+            return
+        bar = self.verticalScrollBar()
+        line = self.fontMetrics().lineSpacing()
+        value = bar.value()
+        # Keep the quote plus the editable line below it fully visible.
+        if rect.top() < 0:
+            value += rect.top() - 8
+        elif rect.bottom() + line > self.viewport().height():
+            value += rect.bottom() + line - self.viewport().height() + 8
+        bar.setValue(max(0, min(bar.maximum(), value)))
 
     def _insert_quote_breaks(self, cursor, count, owner, ids=None):
         ids = ids or [uuid.uuid4().hex for _ in range(count)]

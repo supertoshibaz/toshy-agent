@@ -20,6 +20,18 @@ class FinalizationRequested(RuntimeError):
 
 BLOCKED_TOOL = 'Tool not executed: the user requested a final answer without further actions.'
 
+# Every refusal that happens while the run is finalizing must say explicitly that
+# all tools are off, so a model that still emits a tool call is told to answer.
+FINAL_ANSWER_ONLY_TOOL = (
+    "System: All tools are disabled for the rest of this run because the user requested the final answer. "
+    "Do not call any tool, pipeline, subagent, or MCP action. "
+    "Using the work already completed and the saved tool results, write the final user-facing answer now."
+)
+
+# One further (prefix-identical) model pass after the refusal is allowed. A model
+# that keeps asking for tools must never be re-entered in a loop.
+MAX_BLOCKED_TOOL_ROUNDS = 1
+
 
 def contains_native_tools(value):
     if isinstance(value,dict):
@@ -35,6 +47,9 @@ class RunReasoningControl:
         self.pending = None
         self.finalizing = False
         self.final_answer_started = False
+        # How many times the model was told "tools are off, answer now" during
+        # this run. Run-scoped, never persisted into session metadata.
+        self.blocked_tool_rounds = 0
         self.control_id = uuid.uuid4().hex
         self.parent_run_id = getattr(context, 'parent_run_id', '')
         self.run_id=getattr(context,'run_id','')
@@ -75,7 +90,36 @@ def finish_requested(context=None):
 
 
 def ensure_work_allowed(context=None):
-    if finish_requested(context):raise FinalizationRequested(BLOCKED_TOOL)
+    if finish_requested(context):raise FinalizationRequested(refusal_text(context))
+
+
+def refusal_text(context=None):
+    """Text of the protocol-legal refusal for a tool call that will not run.
+
+    While the run is finalizing the model must be told that *all* tools are
+    disabled and that it has to answer; ``BLOCKED_TOOL`` stays for the internal
+    "operation not executed" cases that happen outside a user finish request.
+    """
+    return FINAL_ANSWER_ONLY_TOOL if finish_requested(context) else BLOCKED_TOOL
+
+
+def register_blocked_tool_round(context=None):
+    """Count one refusal round on the run that owns the finish request."""
+    state = finish_owner(context)
+    if state is None:
+        return 0
+    state.blocked_tool_rounds += 1
+    return state.blocked_tool_rounds
+
+
+def blocked_tool_rounds(context=None):
+    state = finish_owner(context)
+    return state.blocked_tool_rounds if state is not None else 0
+
+
+def blocked_tool_budget_left(context=None):
+    """False once the model has exhausted its post-refusal passes."""
+    return blocked_tool_rounds(context) <= MAX_BLOCKED_TOOL_ROUNDS
 
 
 @contextmanager
@@ -232,7 +276,13 @@ class CompletionControl:
         return await _finish_run(self.run,self)
 
 
-async def _finish_run(run,control=None):
+async def _finish_run(run,control=None,abort=False):
+    """Finish the run softly: complete the current pass, then no more tools.
+
+    ``run.interrupt`` is deliberately left clear on the soft path, so an
+    in-flight model stream and any started operation complete naturally. The
+    abrupt abort is reserved for the separate stop action (``abort=True``).
+    """
     if run.finalizing:return {'success':True,'message':'Запуск уже завершается.'}
     run.finalizing=True;run.stopped=True
     pending=asyncio.get_running_loop().create_future();run.pending=pending
@@ -253,11 +303,31 @@ async def _finish_run(run,control=None):
                     native=response.is_success and response.json().get('success') is True
                 except (httpx.HTTPError,ValueError,AttributeError):pass
     finally:
-        run.interrupt.set()
+        if abort:run.interrupt.set()
         if not pending.done():pending.set_result(None)
         if run.pending is pending:run.pending=None
     return {'success':True,'native_control':native,
             'message':'Новые инструменты запрещены. После завершения начатой операции будет выдан один итоговый ответ.'}
+
+
+def disable_tool_choice(payload, connection):
+    """Constrain the tool choice for a finalizing pass, protocol-aware.
+
+    This is prefix-neutral: ``tools`` stay in the payload with identical content
+    and order, so the rendered prompt (and its KV/prompt cache) is unchanged.
+    Only request-side control fields are touched.
+    """
+    protocol = getattr(connection, 'protocol', '') if connection is not None else ''
+    options = getattr(connection, 'options', None) or {}
+    if protocol in {'chat_completions', 'responses'}:
+        if options.get('compat_tools') != 'off':
+            payload['tool_choice'] = 'none'
+            payload['parallel_tool_calls'] = False
+    elif protocol == 'anthropic_messages':
+        payload['tool_choice'] = {'type': 'none'}
+    elif protocol == 'gemini':
+        tool_config = payload.setdefault('toolConfig', {})
+        tool_config.setdefault('functionCallingConfig', {})['mode'] = 'NONE'
 
 
 @asynccontextmanager
@@ -274,22 +344,13 @@ async def completion_control(client, connection, payload, *, enabled=False):
         await asyncio.shield(run.pending)
     control = CompletionControl(connection, armed, run)
     if armed:
+        # llama.cpp control negotiation only; it is not part of the prompt.
         payload['reasoning_control'] = True
-        if run is not None and run.stopped:
-            # These are llama.cpp request controls, not display filters. Keep
-            # reasoning_format intact: every token actually received is shown.
-            payload['reasoning_effort'] = 'none'
-            payload['chat_template_kwargs'] = {
-                **(payload.get('chat_template_kwargs') or {}), 'enable_thinking': False}
-    owner=finish_owner(context)
-    if owner is not None and owner.final_answer_started:
-        for key in ('tools','functions','function_call','parallel_tool_calls','toolConfig'):
-            payload.pop(key,None)
-        if connection.protocol in {'chat_completions','responses'} and connection.options.get('compat_tools')!='off':payload['tool_choice']='none'
-        else:payload.pop('tool_choice',None)
-        if detected:
-            payload['reasoning_effort']='none'
-            payload['chat_template_kwargs']={**(payload.get('chat_template_kwargs') or {}),'enable_thinking':False}
+    # Prefix-safe finalization: the system prompt, the tool block and the chat
+    # template kwargs stay byte-identical to a normal pass. Only a
+    # prefix-neutral tool choice may be constrained.
+    if finish_owner(context) is not None:
+        disable_tool_choice(payload, connection)
     # Internal compression/model helpers must not replace the visible run's
     # completion. Child agents use their own run ID and cannot affect the parent.
     registered = enabled and context.run_id != 'default' and context.run_id not in _active

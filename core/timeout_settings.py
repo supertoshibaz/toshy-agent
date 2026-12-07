@@ -4,7 +4,7 @@ import tempfile
 import yaml
 from core.paths import APP_PATHS
 
-DEFAULTS = {'max_steps': 20, 'response_timeout': 6000, 'connect_timeout': 15}
+DEFAULTS = {'max_steps': 1000, 'response_timeout': 60000, 'connect_timeout': 15}
 BOUNDS = {'max_steps': (1, 10000), 'response_timeout': (1, 86400), 'connect_timeout': (1, 600)}
 
 

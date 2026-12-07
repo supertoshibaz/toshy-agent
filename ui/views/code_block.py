@@ -52,14 +52,15 @@ class CodeBlockWidget(QFrame):
 
         self.copy_btn = QToolButton(header)
         self.copy_btn.setObjectName("ChatCodeCopyBtn")
-        set_icon(self.copy_btn, 'copy', size=18 if font_size else 16)
+        _copy_icon_size = 18 if font_size else 16
+        set_icon(self.copy_btn, 'copy', size=_copy_icon_size)
         set_text(self.copy_btn, 'ui.console.copy_1ecd', setter='setToolTip')
         self.copy_btn.setCursor(Qt.PointingHandCursor)
-        self.copy_btn.clicked.connect(self._copy_code)
-        self._copy_feedback_timer = QTimer(self)
-        self._copy_feedback_timer.setSingleShot(True)
-        self._copy_feedback_timer.setInterval(1500)
-        self._copy_feedback_timer.timeout.connect(self._reset_copy_icon)
+        from ui.widgets.copy_feedback import attach_copy_feedback
+        self._copy_feedback = attach_copy_feedback(
+            self.copy_btn, self._copy_code, idle_icon='copy', icon_size=_copy_icon_size,
+            idle_tooltip=lambda: set_text(self.copy_btn, 'ui.console.copy_1ecd', setter='setToolTip'))
+        self.copy_btn.clicked.connect(self._copy_feedback.action)
 
         h_layout.addWidget(self.lang_label)
         h_layout.addStretch(1)
@@ -214,10 +215,3 @@ class CodeBlockWidget(QFrame):
 
     def _copy_code(self):
         QGuiApplication.clipboard().setText(self.code_text)
-        set_icon(self.copy_btn, 'check', size=18 if self._font_size else 16)
-        set_text(self.copy_btn, 'ui.code_block.copied_aeaa', setter='setToolTip')
-        self._copy_feedback_timer.start()
-
-    def _reset_copy_icon(self):
-        set_icon(self.copy_btn, 'copy', size=18 if self._font_size else 16)
-        set_text(self.copy_btn, 'ui.console.copy_1ecd', setter='setToolTip')

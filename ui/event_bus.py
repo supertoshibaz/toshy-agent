@@ -27,6 +27,8 @@ class AppEventBus(QObject):
     sessions_updated = Signal()             # Сигнал для обновления дерева сессий
     session_renamed = Signal(str, str)       # old_session_id, new_session_id
     branch_renamed = Signal(str, str, str)   # session_id, old_branch, new_branch
+    session_mark_set_requested = Signal(str, str, str)  # session_id, branch, text — поставить/сменить метку
+    session_mark_clear_requested = Signal(str, str)     # session_id, branch — снять метку
     workspace_view_changed = Signal(int)     # Активная центральная вкладка (0: Chat, 1: Projects, ...)
     session_memory_mode_changed = Signal(str, str)  # session_id, text|vector
     session_thoughts_context_changed = Signal(str, bool)  # session_id, include reasoning in model context

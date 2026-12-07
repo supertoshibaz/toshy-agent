@@ -37,6 +37,7 @@ class ChatStreamWorker(QThread):
     answer_restart_received = Signal()
     answer_continue_received = Signal()
     reasoning_control_received = Signal(dict)
+    run_snapshot_received = Signal(dict)
 
     def __init__(
         self,
@@ -53,6 +54,9 @@ class ChatStreamWorker(QThread):
         resume_run_id: str = '',
         resume_mode: str = 'native',
         raw_request: bool = False,
+        follow_run_id: str = '',
+        follow_after: int = 0,
+        follow_epoch: str = '',
         parent=None
     ):
         super().__init__(parent)
@@ -74,6 +78,12 @@ class ChatStreamWorker(QThread):
         self.resume_run_id = resume_run_id
         self.resume_mode = resume_mode
         self.raw_request = bool(raw_request)
+        self.follow_run_id = str(follow_run_id or '')
+        self.follow_after = int(follow_after or 0)
+        self.follow_epoch = str(follow_epoch or '')
+        self._detached = False
+        self.ended_without_done = False
+        self.run_snapshot = None
         self.result_state = None
         self.reasoning_control_state = {}
         self.error_code = ''
@@ -81,7 +91,7 @@ class ChatStreamWorker(QThread):
         self._preserve_pause = False
         self._is_cancelled = False
         self.was_cancelled = False
-        self.run_id = resume_run_id or uuid.uuid4().hex
+        self.run_id = follow_run_id or resume_run_id or uuid.uuid4().hex
         self._client = None
         self._cancel_thread = None
         self._final_content_parts: List[str] = []
@@ -130,6 +140,13 @@ class ChatStreamWorker(QThread):
     def final_content(self) -> str:
         return "".join(self._final_content_parts)
 
+    def detach(self):
+        """Отписаться от потока, не отменяя запуск в ядре."""
+        self._detached = True
+        client = self._client
+        if client is not None:
+            client.interrupt_stream()
+
     def stop_thinking(self, control_id=None):
         """Called by an AsyncRunner, never blocks the GUI or closes the stream."""
         if control_id is None:
@@ -147,39 +164,55 @@ class ChatStreamWorker(QThread):
 
     def run(self):
         self.core_token = load_or_create_core_token()
-        url = f"{self.base_url}/v1/chat/completions"
-        payload = {
-            "messages": self.messages,
-            "stream": True,
-            "temp_memory_mode": self.temp_memory_mode,
-            "limit_ranking": self.limit_ranking,
-            "include_thoughts_in_context": self.include_thoughts_in_context,
-            "run_id": self.run_id,
-            "persist_result": self.persist_result,
-            "use_provided_history": self.use_provided_history,
-            "raw_request": self.raw_request,
-        }
-        if self.pipeline is not None:
-            payload["pipeline"] = self.pipeline
-        payload['model_profile_id'] = self.model_profile_id
-        payload['reasoning_effort'] = self.reasoning_effort
-        if self.resume_run_id:
-            payload.update(resume_run_id=self.resume_run_id, resume_mode=self.resume_mode)
-        if self.session_id:
-            payload["session_id"] = self.session_id
-            payload["branch"] = self.branch
-        if self.workspace_root:
-            payload["workspace_root"] = self.workspace_root
+        follow = bool(self.follow_run_id)
+        if follow:
+            url = f"{self.base_url}/v1/chat/runs/{self.follow_run_id}/events"
+            method = "GET"
+            params = {"after": self.follow_after}
+            if self.follow_epoch:
+                params["epoch"] = self.follow_epoch
+            payload = None
+        else:
+            url = f"{self.base_url}/v1/chat/completions"
+            method = "POST"
+            params = None
+            payload = {
+                "messages": self.messages,
+                "stream": True,
+                "temp_memory_mode": self.temp_memory_mode,
+                "limit_ranking": self.limit_ranking,
+                "include_thoughts_in_context": self.include_thoughts_in_context,
+                "run_id": self.run_id,
+                "persist_result": self.persist_result,
+                "use_provided_history": self.use_provided_history,
+                "raw_request": self.raw_request,
+            }
+            if self.pipeline is not None:
+                payload["pipeline"] = self.pipeline
+            payload['model_profile_id'] = self.model_profile_id
+            payload['reasoning_effort'] = self.reasoning_effort
+            if self.resume_run_id:
+                payload.update(resume_run_id=self.resume_run_id, resume_mode=self.resume_mode)
+            if self.session_id:
+                payload["session_id"] = self.session_id
+                payload["branch"] = self.branch
+            if self.workspace_root:
+                payload["workspace_root"] = self.workspace_root
 
         try:
-            from core.model_connections import load_settings, push_runtime_keys
-            profile_id = self.resume_model_profile_id or self.model_profile_id or load_settings().get('selected')
-            if profile_id:
-                push_runtime_keys(connection_id=profile_id)
+            if not follow:
+                from core.model_connections import load_settings, push_runtime_keys
+                profile_id = self.resume_model_profile_id or self.model_profile_id or load_settings().get('selected')
+                if profile_id:
+                    try:
+                        push_runtime_keys(connection_id=profile_id, base_url=self.base_url)
+                    except Exception as error:
+                        self.error_occurred.emit(f"PROFILE_KEY_TRANSFER_FAILED::{error}")
+                        return
             client_timeout = httpx.Timeout(connect=5.0, read=None, write=60.0, pool=5.0)
             with core_http_client(self.base_url, timeout=client_timeout) as client:
                 self._client = client
-                with client.stream("POST", url, json=payload, headers=auth_headers(self.core_token)) as response:
+                with client.stream(method, url, params=params, json=payload, headers=auth_headers(self.core_token)) as response:
                     if response.status_code != 200:
                         if self._is_cancelled:
                             return
@@ -189,7 +222,7 @@ class ChatStreamWorker(QThread):
 
                     terminal = False
                     for line in response.iter_lines():
-                        if self._is_cancelled:
+                        if self._is_cancelled or self._detached:
                             break
 
                         if line.startswith("data: "):
@@ -214,6 +247,10 @@ class ChatStreamWorker(QThread):
                                 if event_type == 'run_status':
                                     self.result_state = dict(data)
                                     self.run_state_received.emit(dict(data))
+                                    continue
+                                if event_type == 'run_snapshot':
+                                    self.run_snapshot = dict(data)
+                                    self.run_snapshot_received.emit(dict(data))
                                     continue
                                 if event_type == 'answer_continue':
                                     self.answer_continue_received.emit()
@@ -282,14 +319,17 @@ class ChatStreamWorker(QThread):
                                         self.content_chunk_received.emit(delta)
                             except Exception:
                                 pass
-                    if not terminal and not self._is_cancelled:
-                        self.error_occurred.emit('Соединение с ядром прервано до завершения ответа.')
+                    if not terminal and not self._is_cancelled and not self._detached:
+                        if self.follow_run_id:
+                            self.ended_without_done = True   # подписка потеряна, запуск жив
+                        else:
+                            self.error_occurred.emit('Соединение с ядром прервано до завершения ответа.')
 
         except httpx.ConnectError:
-            if not self._is_cancelled:
+            if not self._is_cancelled and not self._detached:
                 self.error_occurred.emit("CONNECTION_OFFLINE")
         except Exception as e:
-            if not self._is_cancelled:
+            if not self._is_cancelled and not self._detached:
                 self.error_occurred.emit(str(e))
         finally:
             self._client = None

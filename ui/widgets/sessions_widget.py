@@ -17,6 +17,8 @@ from ui.core_bridge.async_runner import AsyncRunner
 from ui.core_bridge.process_manager import core_process
 from ui.core_bridge.session_client import SessionApiClient
 from ui.event_bus import event_bus
+from ui.app_state import app_state
+from ui.widgets.dialogs import InputDialog
 
 
 _AUTO_FOLDER = object()
@@ -155,8 +157,8 @@ class SessionsWidget(QWidget):
         layout.addWidget(self.content_stack, 1)
 
         self.tree = SidebarProjectTree(self.content_stack)
-        from ui.generation_status import install_session_status
-        install_session_status(self.tree)
+        from ui.generation_status import SessionStatusCommitDelegate
+        self.tree.setItemDelegate(SessionStatusCommitDelegate(self.tree))
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         self.tree.itemClicked.connect(self._on_item_clicked)
@@ -368,8 +370,16 @@ class SessionsWidget(QWidget):
             item.setForeground(0, active_color if is_active else color)
             item.setFont(0, font_bold if is_active else font_normal)
 
-    def _run_session_action(self, action, on_success=None):
+    def _run_session_action(self, action, on_success=None, session_id=None):
         self.tree.setEnabled(False)
+
+        def readable(text):
+            # Сообщения ядра содержат технический ID папки; в интерфейсе
+            # показываем название сессии.
+            value = str(text or '')
+            if session_id:
+                value = value.replace(str(session_id), app_state.display_session(session_id))
+            return value
 
         def finished(result):
             self.tree.setEnabled(True)
@@ -377,7 +387,7 @@ class SessionsWidget(QWidget):
                 QMessageBox.warning(
                     self,
                     tr('ui.file_manager_widget.error_bf22'),
-                    str(result.get("message") or tr('ui.caption.ed52c4ee54a0')),
+                    readable(result.get("message") or tr('ui.caption.ed52c4ee54a0')),
                 )
                 self._poll_session_catalog()
                 return
@@ -387,7 +397,12 @@ class SessionsWidget(QWidget):
 
         def failed(error):
             self.tree.setEnabled(True)
-            QMessageBox.warning(self, tr('ui.file_manager_widget.error_bf22'), tr('ui.sessions_widget.session_operation_failed_v0_9685', v0=error))
+            text = str(error or '').lower()
+            if 'идёт генерация' in text or '409' in text:
+                QMessageBox.warning(self, tr('ui.file_manager_widget.error_bf22'),
+                                    tr('ui.caption.7e5c2d8f41b6'))
+                return
+            QMessageBox.warning(self, tr('ui.file_manager_widget.error_bf22'), tr('ui.sessions_widget.session_operation_failed_v0_9685', v0=readable(error)))
 
         self.async_runner.submit(action, finished, failed)
 
@@ -528,6 +543,29 @@ class SessionsWidget(QWidget):
     # ------------------------------------------------------------------
     # Rename / context menu / delete
     # ------------------------------------------------------------------
+    def _find_tree_item(self, data: Any) -> Optional[QTreeWidgetItem]:
+        """Ищет элемент заново по снимку data.
+
+        За время блокирующего menu.exec() дерево могли пересобрать, поэтому
+        держать ссылку на QTreeWidgetItem между меню и действием нельзя.
+        """
+        if not isinstance(data, dict):
+            return None
+        wanted_type, wanted_id = data.get("type"), data.get("id")
+        root = self.tree.invisibleRootItem()
+        stack = [root.child(index) for index in range(root.childCount())]
+        while stack:
+            candidate = stack.pop()
+            try:
+                candidate_data = candidate.data(0, Qt.UserRole) or {}
+                children = [candidate.child(index) for index in range(candidate.childCount())]
+            except RuntimeError:
+                continue
+            if candidate_data.get("type") == wanted_type and candidate_data.get("id") == wanted_id:
+                return candidate
+            stack.extend(children)
+        return None
+
     def _rename_item(self, item: QTreeWidgetItem):
         active = getattr(self, '_finish_inline_rename', None)
         if active:
@@ -648,7 +686,19 @@ class SessionsWidget(QWidget):
 
         data = item.data(0, Qt.UserRole) or {}
         item_type = data.get("type")
+        if item_type not in {"folder", "session", "branch"}:
+            return
+        session_id = str(data.get("session_id") or "")
+        branch = str(data.get("branch") or "main")
         rename = localize(add_caption_action(menu, 'addAction', "Rename"), 'ui.projects_view.rename_3064')
+        mark_set = mark_change = mark_remove = None
+        if item_type in {"session", "branch"}:
+            # Порядок пунктов: Rename → Create/Change/Remove mark → Delete.
+            if app_state.session_marks.get((session_id, branch)):
+                mark_change = localize(add_caption_action(menu, 'addAction', "Change mark"), 'ui.sessions_marks.change_mark')
+                mark_remove = localize(add_caption_action(menu, 'addAction', "Remove mark"), 'ui.sessions_marks.remove_mark')
+            else:
+                mark_set = localize(add_caption_action(menu, 'addAction', "Create mark"), 'ui.sessions_marks.create_mark')
 
         if item_type == "folder":
             new_sub = localize(add_caption_action(menu, 'addAction', "New subfolder"), 'ui.projects_view.new_subfolder_1f05')
@@ -657,15 +707,25 @@ class SessionsWidget(QWidget):
         elif item_type == "session":
             open_chat = localize(add_caption_action(menu, 'addAction', "Open in Chat"), 'ui.projects_view.open_in_chat_1d52')
             delete = localize(add_caption_action(menu, 'addAction', "Delete session"), 'ui.projects_view.delete_session_ba2b')
-        elif item_type == "branch":
+        else:
             open_chat = localize(add_caption_action(menu, 'addAction', "Open in Chat"), 'ui.projects_view.open_in_chat_1d52')
             delete = localize(add_caption_action(menu, 'addAction', "Delete branch"), 'ui.projects_view.delete_branch_1c3f')
-        else:
-            return
 
+        # menu.exec() — вложенный цикл событий: за это время дерево может быть
+        # пересобрано (опрос каталога, sessions_updated), и item станет битым.
+        # Всё, что нужно после меню, берём из снимка data или ищем заново.
         chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
         if chosen == rename:
-            self._rename_item(item)
+            target = self._find_tree_item(data)
+            if target is not None:
+                self._rename_item(target)
+            return
+
+        if chosen is not None and (chosen == mark_set or chosen == mark_change):
+            self._edit_mark(session_id, branch)
+            return
+        if chosen is not None and chosen == mark_remove:
+            event_bus.session_mark_clear_requested.emit(session_id, branch)
             return
 
         if item_type == "folder":
@@ -685,12 +745,24 @@ class SessionsWidget(QWidget):
                     )
             return
 
-        session_id = str(data.get("session_id") or "")
-        branch = str(data.get("branch") or "main")
         if chosen == open_chat:
             self._open_chat(session_id, branch)
         elif chosen == delete:
-            self._delete_item(item)
+            self._delete_item(data)
+
+    def _edit_mark(self, session_id: str, branch: str):
+        """Текст метки вводится здесь, запись уходит только через шину."""
+        current = app_state.session_marks.get((session_id, branch), "")
+        text, ok = InputDialog.getText(
+            self,
+            tr('ui.sessions_marks.dialog_title'),
+            tr('ui.sessions_marks.dialog_label'),
+            text=current,
+        )
+        text = str(text or '').strip()
+        if not ok or not text:
+            return
+        event_bus.session_mark_set_requested.emit(session_id, branch, text)
 
     def _delete_sessions(self, session_ids):
         ids = [str(value) for value in (session_ids or []) if str(value)]
@@ -723,8 +795,10 @@ class SessionsWidget(QWidget):
 
         self._run_session_action(action, done)
 
-    def _delete_item(self, item: QTreeWidgetItem):
-        data = item.data(0, Qt.UserRole) or {}
+    def _delete_item(self, data: Any):
+        # Действие выполняется после закрытия меню, поэтому принимаем снимок data,
+        # а не QTreeWidgetItem: к этому моменту он может быть уже удалён.
+        data = data if isinstance(data, dict) else {}
         session_id = str(data.get("session_id") or "")
         item_type = data.get("type")
 
@@ -732,7 +806,7 @@ class SessionsWidget(QWidget):
             reply = QMessageBox.question(
                 self,
                 tr('ui.sessions_widget.delete_session_52a9'),
-                tr('ui.sessions_widget.permanently_delete_session_v0_and_all_59c3', v0=session_id),
+                tr('ui.sessions_widget.permanently_delete_session_v0_and_all_59c3', v0=app_state.display_session(session_id)),
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply == QMessageBox.Yes:
@@ -745,15 +819,17 @@ class SessionsWidget(QWidget):
                 self._run_session_action(
                     lambda: self.session_manager.delete_session(session_id),
                     session_deleted,
+                    session_id=session_id,
                 )
             return
 
         if item_type == "branch":
             branch = str(data.get("branch") or "main")
+            branch_title = app_state.branch_titles.get((session_id, branch), branch)
             reply = QMessageBox.question(
                 self,
                 tr('ui.sessions_widget.delete_branch_635e'),
-                tr('ui.sessions_widget.delete_branch_v0_in_session_v1_3a91', v0=branch, v1=session_id),
+                tr('ui.sessions_widget.delete_branch_v0_in_session_v1_3a91', v0=branch_title, v1=app_state.display_session(session_id)),
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply == QMessageBox.Yes:
@@ -765,4 +841,5 @@ class SessionsWidget(QWidget):
                 self._run_session_action(
                     lambda: self.session_manager.delete_branch(session_id, branch),
                     branch_deleted,
+                    session_id=session_id,
                 )

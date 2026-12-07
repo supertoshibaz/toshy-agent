@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -25,7 +26,10 @@ from core.paths import APP_PATHS
 from core.registry import ModuleRegistry
 from core.security import load_or_create_core_token, token_matches
 from core.session_manager import SessionManager
+from core.sqlite_storage import RevisionConflict
 from core.system_prompt import render_system_prompt_preview_markdown
+from core.run_registry import run_registry
+from core.chat_runs import mark_interrupted_runs
 
 
 APP_PATHS.ensure_runtime_dirs()
@@ -38,6 +42,9 @@ logging.getLogger("uvicorn.access").addFilter(UiPollAccessFilter())
 
 with open(APP_PATHS.config, "r", encoding="utf-8") as config_file:
     config = yaml.safe_load(config_file) or {}
+
+from core.model_queue import set_default_slots
+set_default_slots((config or {}).get('model_parallel_requests'))
 
 llm_cfg = config.get("llm", {})
 embedding_cfg = config.get("embedding", {})
@@ -69,6 +76,10 @@ def _validate_agent(instance):
 
 agent_core = registry.plugins.build('core.agent', _default_agent, host=registry,
     validate=_validate_agent, data={'client': client, 'memory': memory, 'registry': registry})
+class AnswerLoss(Exception):
+    """Снимок окна удалил бы завершённый ответ модели."""
+
+
 session_manager = SessionManager(sessions_dir=str(APP_PATHS.sessions))
 core_token = load_or_create_core_token()
 from core.toshy_mcp import CoreToshyMcp
@@ -78,8 +89,6 @@ registry.core_components = [toshy_mcp]
 
 _session_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _sessions_catalog_lock = asyncio.Lock()
-_active_chat_runs: Dict[str, asyncio.Task] = {}
-_active_chat_runs_lock = asyncio.Lock()
 _recovered_pipeline_tasks = set()
 
 
@@ -87,19 +96,136 @@ def _session_lock(session_id: Optional[str]) -> asyncio.Lock:
     return _session_locks[session_id or "_no_session"]
 
 
+# =========================================================================
+# Читаемые идентификаторы старых сессий (однократная идемпотентная миграция)
+# =========================================================================
+
+_LEGACY_SESSION_ID = re.compile(r'^session_\d+$')
+
+
+def _session_health(session_id: str) -> Dict[str, Any]:
+    """Что должно пережить переименование папки сессии."""
+    health: Dict[str, Any] = {'exists': False, 'branches': [], 'title': False,
+                              'number': None, 'runs': 0, 'messages': 0}
+    store = session_manager.storage(session_id)
+    if not store.exists():
+        return health
+    health['exists'] = True
+    try:
+        health['branches'] = [name for name, _title, _updated, _count in store.branch_headers()]
+        with store.connection() as db:
+            health['title'] = bool(db.execute(
+                "SELECT 1 FROM state WHERE key LIKE 'conversation_title:%'").fetchone())
+            health['runs'] = db.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
+            health['messages'] = db.execute('SELECT COUNT(*) FROM messages').fetchone()[0]
+        metadata, _branch = session_manager.load_session_metadata(session_id, branch='main')
+        health['number'] = metadata.get('project_session_number')
+    except Exception as error:
+        core_logger.event('storage', 'SESSION_ID_MIGRATION_CHECK', f'{session_id}: {error}', level='WARNING')
+    return health
+
+
+def _migrate_client_artifacts(old_id: str, new_id: str) -> None:
+    """Best-effort перенос ID в файлах GUI. Нечитаемое отбрасывается, не падаем."""
+    state_path = APP_PATHS.ui_state
+    try:
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        state = None
+    if isinstance(state, dict):
+        active = state.get('active_chat')
+        if isinstance(active, dict) and active.get('session') == old_id:
+            active['session'] = new_id
+            try:
+                state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding='utf-8')
+            except OSError:
+                pass
+
+    status_path = APP_PATHS.runtime / 'generation_status.json'
+    try:
+        records = json.loads(status_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(records, list):
+        return
+    cleaned, changed = [], False
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        if item.get('session') == old_id:
+            item = dict(item)
+            item['session'] = new_id
+            changed = True
+        cleaned.append(item)
+    if changed or len(cleaned) != len(records):
+        try:
+            status_path.write_text(json.dumps(cleaned, ensure_ascii=False), encoding='utf-8')
+        except OSError:
+            pass
+
+
+def _migrate_session_ids() -> None:
+    """Приводит старые папки session_N к виду session-YYYYMMDD-<hash>.
+
+    Идемпотентно: новые идентификаторы под регулярку не попадают. Занятые
+    сессии (замок или активный запуск) переносятся при следующем старте.
+    """
+    legacy = sorted(identity for identity in session_manager.list_sessions()
+                    if _LEGACY_SESSION_ID.match(identity))
+    if not legacy:
+        return
+    busy = run_registry.active_session_ids()
+    migrated, skipped = 0, 0
+    for old_id in legacy:
+        try:
+            if _session_lock(old_id).locked() or old_id in busy:
+                skipped += 1
+                continue
+            folder = session_manager.get_session_dir(old_id, create=False)
+            if not os.path.isdir(folder):
+                skipped += 1
+                continue
+            stamp = time.strftime('%Y%m%d', time.localtime(os.stat(folder).st_ctime))
+            suffix = hashlib.sha1(old_id.encode('utf-8')).hexdigest()[:4]
+            new_id = f'session-{stamp}-{suffix}'
+            result = session_manager.rename_session(old_id, new_id)
+            if not result.get('success'):
+                skipped += 1
+                core_logger.event('storage', 'SESSION_ID_MIGRATION_SKIP',
+                                  f"{old_id}: {result.get('message')}", level='WARNING')
+                continue
+            actual = str(result.get('new_session_id') or new_id)
+            health = _session_health(actual)
+            if not health['exists']:
+                # Папка переехала, но содержимое недоступно: возвращаем как было,
+                # чтобы не потерять сессию.
+                session_manager.rename_session(actual, old_id)
+                skipped += 1
+                core_logger.event('storage', 'SESSION_ID_MIGRATION_ROLLBACK', old_id, level='WARNING')
+                continue
+            _migrate_client_artifacts(old_id, actual)
+            migrated += 1
+        except Exception as error:
+            skipped += 1
+            core_logger.event('storage', 'SESSION_ID_MIGRATION_ERROR',
+                              f'{old_id}: {error}', level='WARNING')
+    core_logger.event('storage', 'SESSION_ID_MIGRATION',
+                      f'перенесено: {migrated}, пропущено: {skipped}')
+
+
 @asynccontextmanager
-async def _chat_guard(session_id: Optional[str]):
-    """Сериализует только запросы одной сессии, не блокируя независимые чаты."""
-    if session_id:
-        async with _session_lock(session_id):
-            yield
-    else:
+async def _chat_guard(session_id: Optional[str], branch: Optional[str] = None):
+    """Один запуск на ветку. Разные ветки одной сессии идут параллельно."""
+    async with run_registry.run_lock(session_id, branch):
         yield
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await registry.async_init_all()
+    # Однократная идемпотентная миграция: старые папки session_N → session-YYYYMMDD-hash.
+    await asyncio.to_thread(_migrate_session_ids)
+    await asyncio.to_thread(mark_interrupted_runs, str(APP_PATHS.sessions))
     core_logger.info("APP_INIT", "Все модули успешно инициализированы.")
     async def history_monitor():
         from core.file_history import get_history, _finish_thread
@@ -124,7 +250,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Modular AI Agent Core", lifespan=lifespan)
 toshy_mcp_endpoint = install_toshy_mcp(app, toshy_mcp)
 from core.file_history_api import install as install_file_history
-install_file_history(app, session_manager, default_workspace, registry, lambda: bool(_active_chat_runs))
+install_file_history(app, session_manager, default_workspace, registry, lambda: bool(run_registry.active()))
 
 
 @app.middleware("http")
@@ -176,10 +302,9 @@ async def cancel_chat_run(run_id: str, request: Request):
     if not run_key:
         raise HTTPException(status_code=400, detail="run_id is required")
 
-    async with _active_chat_runs_lock:
-        task = _active_chat_runs.get(run_key)
-
-    active = bool(task and not task.done())
+    record = run_registry.get(run_key)
+    active = bool(record is not None and record.status in {'running', 'awaiting'}
+                  and record.task is not None and not record.task.done())
     try:
         cancel_options = await request.json()
     except Exception:
@@ -194,7 +319,7 @@ async def cancel_chat_run(run_id: str, request: Request):
     if run_key.isalnum() and not (keep_pause and found_pause):
         (agent_core.pipeline_service.root / f'{run_key}_request.json').unlink(missing_ok=True)
     if active:
-        task.cancel()
+        run_registry.cancel(run_key)
         core_logger.info("CHAT_CANCEL", f"Отмена запуска {run_key}")
     from core.child_runs import cancel_child_runs
     children = await cancel_child_runs(run_key, whole_chat=True)
@@ -253,6 +378,56 @@ async def stop_chat_thinking(run_id: str, request: Request):
     return await stop_thinking(run_id, body.get('control_id'))
 
 
+@app.get('/v1/chat/runs')
+async def list_chat_runs(session_id: Optional[str] = None, branch: Optional[str] = None,
+                         include_finished: int = 0):
+    runs = run_registry.active(session_id=session_id, branch=branch,
+                               include_finished=bool(include_finished))
+    result = []
+    for record in runs:
+        brief = record.brief()
+        if record.session_id:
+            try:
+                brief['revision'] = session_manager.branch_revision(record.session_id, record.branch)
+            except Exception:
+                brief['revision'] = None
+        result.append(brief)
+    return {'runs': result}
+
+
+@app.get('/v1/chat/runs/{run_id}')
+async def chat_run_state(run_id: str):
+    record = run_registry.get(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail='Запуск не найден.')
+    state = record.state()
+    if record.session_id:
+        try:
+            state['revision'] = session_manager.branch_revision(record.session_id, record.branch)
+        except Exception:
+            state['revision'] = None
+    return state
+
+
+@app.get('/v1/chat/runs/{run_id}/events')
+async def chat_run_events(run_id: str, request: Request, after: int = 0, epoch: str = ''):
+    record = run_registry.get(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail='Запуск не найден.')
+    if epoch and epoch != record.epoch:
+        raise HTTPException(status_code=409, detail='Запуск заменён новой попыткой.')
+
+    async def stream():
+        try:
+            async for event in record.stream(after):
+                yield 'data: ' + json.dumps(event, ensure_ascii=False) + '\n\n'
+        except asyncio.CancelledError:
+            return
+        yield 'data: [DONE]\n\n'
+
+    return StreamingResponse(stream(), media_type='text/event-stream')
+
+
 @app.get('/v1/memory/records')
 async def memory_records_api(kind: str = 'permanent', session_id: str = ''):
     from core.memory_records import list_records
@@ -300,7 +475,7 @@ async def pipeline_catalog(session_id: Optional[str] = None, branch: str = "main
 
 @app.get("/v1/pipelines/pending")
 async def pipeline_pending(session_id: Optional[str] = None):
-    return {"requests": agent_core.pipeline_service.broker.pending(session_id), "active_runs": list(_active_chat_runs)}
+    return {"requests": agent_core.pipeline_service.broker.pending(session_id), "active_runs": [record.run_id for record in run_registry.active()]}
 
 
 @app.post("/v1/pipelines/requests/{request_id}/resume")
@@ -309,11 +484,14 @@ async def pipeline_resume(request_id: str, request: Request):
         broker = agent_core.pipeline_service.broker
         has_waiter = request_id in broker.waiters
         answered = broker.respond(request_id, await request.json())
+        run_record = run_registry.get(str(answered.get('run_id') or ''))
+        if run_record is not None:
+            run_record.clear_pause()
         if not has_waiter:
             from modules.pipelines.storage import load_layout
             rid = answered.get("run_id", "")
             replay = load_layout(agent_core.pipeline_service.root / f'{rid}_request.json')
-            if replay.get("status") == "pending" and rid not in _active_chat_runs:
+            if replay.get("status") == "pending" and (run_record is None or run_record.status not in {'running', 'awaiting'}):
                 async def recover():
                     async for _ in event_stream_generator(replay["body"]):
                         pass
@@ -437,7 +615,7 @@ async def create_session_api(request: Request):
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         metadata['project_session_number'] = number
-        session_id = session_manager.get_next_default_session_id()
+        session_id = session_manager.new_session_id()
         session_manager.save_session(session_id, [], metadata, branch="main")
         try:
             placed = session_manager.set_session_folder(session_id, folder_id)
@@ -741,7 +919,7 @@ async def load_session_api(session_id: str, branch: Optional[str] = None, backgr
                            limit: Optional[int] = None, before: Optional[int] = None):
     # The generation mutex serializes mutations, not readers. SQLite supplies
     # committed snapshots while another task streams into the same session.
-    active_runs = {identity for identity, task in _active_chat_runs.items() if not task.done()}
+    active_runs = {record.run_id for record in run_registry.active()}
 
     def read_snapshot():
         page = {}
@@ -767,12 +945,14 @@ async def load_session_api(session_id: str, branch: Optional[str] = None, backgr
         response_meta = dict(metadata)
         response_meta["effective_project_settings"] = effective
         response_meta["workspace_root"] = effective.get("workspace_path") or default_workspace
+        revision = session_manager.branch_revision(session_id, active_branch)
         return {
             "messages": [message_to_dict(message) for message in messages],
             "metadata": response_meta,
             "branch": active_branch,
             "page": page,
             "timeline": session_manager.storage(session_id).read_timeline(active_branch, session_id),
+            "revision": revision,
         }
 
     result = await asyncio.to_thread(read_snapshot)
@@ -783,6 +963,14 @@ async def load_session_api(session_id: str, branch: Optional[str] = None, backgr
     return result
 
 
+@app.get('/v1/sessions/{session_id}/revision')
+async def session_branch_revision_api(session_id: str, branch: Optional[str] = None):
+    if not await asyncio.to_thread(session_manager.has_session, session_id):
+        raise HTTPException(status_code=404, detail='Session not found')
+    revision = await asyncio.to_thread(session_manager.branch_revision, session_id, branch)
+    return {'revision': int(revision)}
+
+
 async def _maintain_session_storage(session_id):
     lock = _session_lock(session_id)
     if lock.locked():
@@ -790,7 +978,7 @@ async def _maintain_session_storage(session_id):
     async with lock:
         try:
             await asyncio.to_thread(session_manager.storage(session_id).prune_unreferenced_runs,
-                                    protected=tuple(_active_chat_runs))
+                                    protected=tuple(record.run_id for record in run_registry.active()))
         except (OSError, ValueError) as error:
             core_logger.event('storage', 'SQLITE_MAINTENANCE_DEFERRED', str(error), level='WARNING',
                               context={'session_id': session_id})
@@ -813,6 +1001,8 @@ async def rename_session_api(session_id: str, request: Request):
 
 @app.delete("/v1/sessions/{session_id}")
 async def delete_session_api(session_id: str):
+    if run_registry.has_active(session_id):
+        raise HTTPException(status_code=409, detail='Идёт генерация. Дождитесь завершения или остановите её.')
     lock = _session_lock(session_id)
     if lock.locked():
         raise HTTPException(status_code=409, detail="Нельзя удалить сессию во время выполнения запроса.")
@@ -885,6 +1075,12 @@ async def update_session_metadata_api(session_id: str, request: Request):
 async def replace_session_messages_api(session_id: str, request: Request):
     body = await request.json()
     branch = body.get("branch")
+    base_revision = body.get('base_revision')
+    if type(base_revision) is not int or base_revision < 0:
+        raise HTTPException(status_code=400, detail='Не передана версия истории (base_revision).')
+    allow_truncate = bool(body.get('allow_truncate'))
+    if run_registry.has_active(session_id, body.get('branch') or None):
+        raise HTTPException(status_code=409, detail='Идёт генерация: историю пишет ядро.')
     try:
         messages = messages_from_dict(body.get("messages", []))
     except Exception as error:
@@ -903,19 +1099,39 @@ async def replace_session_messages_api(session_id: str, request: Request):
             if len(old) < prefix_count or (anchor and (len(old) <= prefix_count or old[prefix_count].additional_kwargs.get('chat_id') != anchor)):
                 raise HTTPException(status_code=409, detail='История изменилась. Обновите сессию перед сохранением.')
             updated_messages = old[:prefix_count] + messages
-        session_manager.save_session(session_id, updated_messages, metadata, branch=active_branch)
+        if not allow_truncate and len(updated_messages) < len(old):
+            dropped = old[len(updated_messages):]
+            if any(isinstance(message, AIMessage)
+                   and ((message.additional_kwargs or {}).get('run_state') or {}).get('status') == 'completed'
+                   for message in dropped):
+                raise AnswerLoss('Снимок удаляет завершённый ответ')
+        revision = session_manager.save_session(session_id, updated_messages, metadata,
+                                                branch=active_branch,
+                                                expected_revision=base_revision)
         # Also collect journals left behind by older versions. A just-created
         # active run may not yet have its visible placeholder: protect it.
         session_manager.storage(session_id).prune_unreferenced_runs(protected=protected)
         # GUI deletions/attachment crosses arrive through replace_messages.
         # Only copied files unreferenced by every branch are removed.
         session_manager.cleanup_orphan_attachments(session_id)
-        return active_branch
+        return active_branch, revision
 
     async with _session_lock(session_id):
-        protected = tuple(_active_chat_runs)
-        active_branch = await asyncio.to_thread(save_snapshot)
-    return {"success": True, "branch": active_branch}
+        protected = [record.run_id for record in run_registry.active(session_id)]
+        try:
+            active_branch, revision = await asyncio.to_thread(save_snapshot)
+        except RevisionConflict as conflict:
+            core_logger.event('storage', 'BRANCH_WRITE_REJECTED', 'Устаревшая версия истории',
+                              details={'session_id': session_id, 'branch': branch,
+                                       'base_revision': base_revision, 'current': conflict.current})
+            raise HTTPException(status_code=409,
+                                detail={'code': 'stale_revision', 'revision': conflict.current})
+        except AnswerLoss as loss:
+            core_logger.event('storage', 'BRANCH_WRITE_REJECTED', str(loss),
+                              details={'session_id': session_id, 'branch': branch,
+                                       'base_revision': base_revision})
+            raise HTTPException(status_code=409, detail={'code': 'answer_would_be_lost'})
+    return {"success": True, "branch": active_branch, "revision": revision}
 
 
 @app.patch("/v1/sessions/{session_id}/messages/{identity}/pin")
@@ -935,28 +1151,6 @@ async def set_message_pin_api(session_id: str, identity: str, request: Request):
             raise HTTPException(status_code=404, detail='Сообщение удалено')
         session_manager.save_session(session_id, messages, metadata, branch=branch)
     return {'success': True}
-
-
-@app.post("/v1/sessions/{session_id}/messages/move-selection")
-async def move_selected_messages_api(session_id: str, request: Request):
-    from core.message_transfer import move_selection, StaleConversation
-    body = await request.json()
-    target = str(body.get('destination_session') or '')
-    if not target:
-        raise HTTPException(status_code=400, detail='Укажите целевую сессию')
-    async with _sessions_catalog_lock:
-        async with AsyncExitStack() as stack:
-            for identity in sorted({session_id, target}):
-                lock = _session_lock(identity)
-                if lock.locked():
-                    raise HTTPException(status_code=409, detail='Сессия выполняет запрос. Дождитесь его завершения.')
-                await stack.enter_async_context(lock)
-            try:
-                return await asyncio.to_thread(move_selection, session_manager, session_id, **body)
-            except StaleConversation as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            except (ValueError, FileNotFoundError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/v1/sessions/{session_id}/branches")
@@ -1009,6 +1203,8 @@ async def checkout_branch_api(session_id: str, request: Request):
 @app.post("/v1/sessions/{session_id}/branches/delete")
 async def delete_branch_api(session_id: str, request: Request):
     body = await request.json()
+    if run_registry.has_active(session_id):
+        raise HTTPException(status_code=409, detail='Идёт генерация. Дождитесь завершения или остановите её.')
     async with _session_lock(session_id):
         return await asyncio.to_thread(session_manager.delete_branch, session_id, body.get("branch_name", ""))
 
@@ -1224,11 +1420,16 @@ def _prepare_chat(body: Dict[str, Any]) -> Tuple[List[BaseMessage], Dict[str, An
         if mode not in {'native', 'logical'}:
             raise ValueError('Неверный способ продолжения.')
         messages = resume_protocol(previous)
+        from core.model_connections import resolve_profile_id
+        resume_profile = str(previous.get('model_profile_id') or '')
+        if not resume_profile or not resume_profile == resolve_profile_id(resume_profile):
+            resume_profile = frozen_profile_id
         context = replace(context, run_id=resume_id, resume_run_id=resume_id, resume_mode=mode,
                           selected_pipeline=previous.get('selected_pipeline', ''),
-                          model_profile_id=previous.get('model_profile_id', frozen_profile_id),
+                          model_profile_id=resume_profile,
                           reasoning_effort=previous.get('reasoning_effort', ''),
                           full_web_pages=bool(previous.get('full_web_pages', False)))
+        metadata['model_profile_id'] = resume_profile
     from core.chat_references import ensure_history_ids
     # A checkpoint is the existing model protocol, not a new UI history.
     # Adding IDs here inserts new user metadata before old assistant messages.
@@ -1547,26 +1748,22 @@ async def _save_visible_result(
         session_manager.mark_task_activity(session_id, branch, last_user)
 
 
-async def event_stream_generator(body: Dict[str, Any]):
+async def _chat_run_main(record):
     from core.chat_runs import ChatRunJournal, load_checkpoint, visible_run_message
     from core.llm_client import ContinuationUnsupported
+    body = record.body
+    if not body.get('run_id'):
+        body['run_id'] = record.run_id
     session_id = body.get('session_id')
-    run_id = str(body.get('run_id') or '').strip()
-    owner_task = asyncio.current_task()
+    run_id = record.run_id
     collector = _RunSegmentCollector()
+    record.collector = collector
     journal = None
     messages = []
     metadata = {}
     active_branch = body.get('branch') or 'main'
-    if run_id and owner_task is not None:
-        async with _active_chat_runs_lock:
-            previous_task = _active_chat_runs.get(run_id)
-            if previous_task and previous_task is not owner_task and not previous_task.done():
-                yield 'data: ' + json.dumps({'type': 'error', 'message': 'Этот запуск уже выполняется.'}, ensure_ascii=False) + '\n\n'
-                return
-            _active_chat_runs[run_id] = owner_task
     try:
-        async with _chat_guard(session_id):
+        async with _chat_guard(session_id, body.get('branch') or 'main'):
             messages, metadata, active_branch, context = _prepare_chat(body)
             if session_id:
                 ordinary = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
@@ -1590,6 +1787,7 @@ async def event_stream_generator(body: Dict[str, Any]):
                         if notes:
                             resume['partial'] = {'content': notes, 'reasoning': '', 'tool_calls': {}, 'provider_deltas': []}
             journal = ChatRunJournal(context, messages, collector, previous=previous)
+            record.journal = journal
             # A stable pointer allows reconstruction from the checkpoint after
             # process exit, without rewriting the full session for each token.
             input_messages = messages_from_dict(journal.data['input_messages'])
@@ -1605,6 +1803,7 @@ async def event_stream_generator(body: Dict[str, Any]):
                     async for event in events:
                         kind = event.get('type')
                         if kind == 'done':
+                            record.final_state = event.get('state') or {}
                             final_messages = event['state']['messages']
                             if final_messages and getattr(final_messages[-1], 'tool_calls', None):
                                 raise RuntimeError('Достигнут лимит шагов. Запуск сохранён; его можно продолжить.')
@@ -1619,12 +1818,24 @@ async def event_stream_generator(body: Dict[str, Any]):
                                 last_user = next((m for m in reversed(input_messages) if isinstance(m, HumanMessage)), None)
                                 if last_user and not last_user.additional_kwargs.get('task_status_check'):
                                     session_manager.mark_task_activity(session_id, active_branch, last_user)
+                                try:
+                                    projected = journal.visible_message()
+                                    core_logger.event('chat', 'RUN_SAVED', 'Запуск сохранён в историю',
+                                        context=context, details={'run_id': run_id, 'session_id': session_id,
+                                        'branch': active_branch, 'messages': len(input_messages) + 1,
+                                        'answer_chars': len(str(projected.content or ''))})
+                                except Exception:
+                                    pass
+                            elif session_id and not body.get('persist_result', True):
+                                core_logger.event('chat', 'RUN_SAVE_SKIPPED', 'Историю сохраняет окно',
+                                    context=context, details={'run_id': run_id, 'branch': active_branch})
                             (agent_core.pipeline_service.root / f'{run_id}_request.json').unlink(missing_ok=True)
                             if session_id and body.get('persist_result', True):
                                 from core.session_titles import schedule_title
                                 schedule_title(client, session_manager, context, input_messages)
-                            yield 'data: ' + json.dumps({'type': 'run_projection', 'segments': collector.segments}, ensure_ascii=False) + '\n\n'
-                            yield 'data: ' + json.dumps({'type': 'run_status', **journal.visible_message().additional_kwargs['run_state']}, ensure_ascii=False) + '\n\n'
+                            record.status = 'completed'
+                            record.publish({'type': 'run_projection', 'segments': collector.segments})
+                            record.publish({'type': 'run_status', **journal.visible_message().additional_kwargs['run_state']})
                             break
                         identity = None
                         if kind == 'content' and collector._assistant_index is not None:
@@ -1633,9 +1844,13 @@ async def event_stream_generator(body: Dict[str, Any]):
                             identity = getattr(collector, '_phase_chat_id', None)
                         if identity:
                             event = {**event, 'chat_id': identity}
-                        yield 'data: ' + json.dumps(event, ensure_ascii=False) + '\n\n'
+                        record.publish(event)
+                        if kind == 'pipeline_pause':
+                            record.set_pause(event)
             except BaseException as error:
                 status = 'stopped' if isinstance(error, (asyncio.CancelledError, GeneratorExit)) else 'unavailable' if isinstance(error, ContinuationUnsupported) else 'interrupted'
+                record.status = status
+                record.error = '' if status == 'stopped' else str(error)
                 # A rejected prefix must not replace the original checkpoint
                 # with an empty attempt or discard incomplete tool fragments.
                 if isinstance(error, ContinuationUnsupported) and previous:
@@ -1646,25 +1861,45 @@ async def event_stream_generator(body: Dict[str, Any]):
                 input_messages = messages_from_dict(journal.data['input_messages'])
                 if session_id and body.get('persist_result', True):
                     session_manager.save_session(session_id, input_messages + [journal.visible_message()], metadata, branch=active_branch)
+                elif session_id and not body.get('persist_result', True):
+                    core_logger.event('chat', 'RUN_SAVE_SKIPPED', 'Историю сохраняет окно',
+                        context=context, details={'run_id': run_id, 'branch': active_branch})
                 # Stop is normal. Prevent generic pipeline recovery from
                 # mistaking a saved chat checkpoint for a pending user pipeline.
                 if not any(p.get('run_id') == run_id for p in agent_core.pipeline_service.broker.pending()):
                     (agent_core.pipeline_service.root / f'{run_id}_request.json').unlink(missing_ok=True)
                 if isinstance(error, (asyncio.CancelledError, GeneratorExit)):
                     return
-                yield 'data: ' + json.dumps({'type': 'run_status', **journal.visible_message().additional_kwargs['run_state']}, ensure_ascii=False) + '\n\n'
+                record.publish({'type': 'run_status', **journal.visible_message().additional_kwargs['run_state']})
                 code = 'continuation_unsupported' if isinstance(error, ContinuationUnsupported) else 'interrupted'
-                yield 'data: ' + json.dumps({'type': 'error', 'code': code, 'message': str(error)}, ensure_ascii=False) + '\n\n'
+                record.publish({'type': 'error', 'code': code, 'message': str(error)})
     except asyncio.CancelledError:
+        record.status = 'stopped'
+        record.error = ''
         return
     except Exception as error:
         core_logger.error('STREAM_ERROR', str(error))
-        yield 'data: ' + json.dumps({'type': 'error', 'message': str(error)}, ensure_ascii=False) + '\n\n'
+        record.status = 'error'
+        record.error = str(error)
+        record.publish({'type': 'error', 'message': str(error)})
     finally:
-        if run_id and owner_task is not None:
-            async with _active_chat_runs_lock:
-                if _active_chat_runs.get(run_id) is owner_task:
-                    _active_chat_runs.pop(run_id, None)
+        record.finished_at = time.time()
+
+
+async def event_stream_generator(body: Dict[str, Any]):
+    record, started = await run_registry.begin(body, _chat_run_main)
+    if not started:
+        same = ((body.get('session_id') or None) == record.session_id
+                and (body.get('branch') or 'main') == record.branch)
+        if not same:
+            yield 'data: ' + json.dumps({'type': 'error', 'message': 'Этот запуск уже выполняется.'}, ensure_ascii=False) + '\n\n'
+            return
+    after = int(body.get('after') or 0)
+    try:
+        async for event in record.stream(after):
+            yield 'data: ' + json.dumps(event, ensure_ascii=False) + '\n\n'
+    except (asyncio.CancelledError, GeneratorExit):
+        return
     yield 'data: [DONE]\n\n'
 
 
@@ -1750,70 +1985,23 @@ async def chat_completions(request: Request):
         return StreamingResponse(event_stream_generator(body), media_type="text/event-stream")
 
     session_id = body.get("session_id")
-    async with _chat_guard(session_id):
-        try:
-            messages, metadata, active_branch, context = _prepare_chat(body)
-            if session_id:
-                ordinary = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
-                if context.task_status_check:
-                    session_manager.begin_task_review(session_id, active_branch)
-                elif ordinary:
-                    session_manager.mark_task_activity(session_id, active_branch, ordinary)
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error))
-        if context.task_status_check and not context.task_status_expected_ids:
-            return {'choices':[{'message':{'role':'assistant','content':'Незавершённых задач нет.'}}]}
-        final_state = None
-        visible_content: List[str] = []
-        run_started_at = time.perf_counter()
-        final_content_started_at: Optional[float] = None
-        thinking_had_activity = False
-        thinking_tools_count = 0
-        segment_collector = _RunSegmentCollector()
-        async with aclosing(agent_core.run_events(messages, context)) as events:
-            async for event in events:
-                event_type = event.get("type")
-                segment_collector.consume(event)
-                if event_type == "thought":
-                    thinking_had_activity = True
-                elif event_type == "tool_start":
-                    thinking_had_activity = True
-                    thinking_tools_count += 1
-                if event_type == "content":
-                    if final_content_started_at is None:
-                        final_content_started_at = time.perf_counter()
-                    visible_content.append(event.get("delta", ""))
-                elif event.get("type") == "content_interim":
-                    # The non-streaming API returns only the final assistant segment.
-                    visible_content.clear()
-                    final_content_started_at = None
-                elif event.get("type") == "content_reset":
-                    visible_content.clear()
-                    final_content_started_at = None
-                elif event.get("type") == "done":
-                    final_state = event["state"]
-        if final_state is None:
-            raise HTTPException(status_code=500, detail="Граф завершился без результата.")
-        stop_at = final_content_started_at if final_content_started_at is not None else time.perf_counter()
-        from core.chat_runs import fold_completed_segments
-        if body.get("persist_result", True):
-            await _save_visible_result(
-                session_id,
-                active_branch,
-                metadata,
-                messages,
-                final_state,
-                thinking_seconds=stop_at - run_started_at,
-                thinking_had_activity=thinking_had_activity,
-                thinking_tools_count=thinking_tools_count,
-                run_segments=fold_completed_segments(segment_collector.finish()),
-            )
-            from core.session_titles import schedule_title
-            schedule_title(client, session_manager, context, messages)
+    try:
+        messages, metadata, active_branch, context = _prepare_chat(body)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    if context.task_status_check and not context.task_status_expected_ids:
+        return {'choices':[{'message':{'role':'assistant','content':'Незавершённых задач нет.'}}]}
 
+    body.setdefault('stream', False)
+    record, _started = await run_registry.begin(body, _chat_run_main)
+    while record.status in {'running', 'awaiting'}:
+        await asyncio.sleep(0.05)
+    if record.status in {'error', 'unavailable'} and record.error:
+        raise HTTPException(status_code=500, detail=record.error)
+    content = ''.join(record.final_parts)
     return JSONResponse({
-        "choices": [{"message": {"role": "assistant", "content": "".join(visible_content)}, "finish_reason": "stop", "index": 0}],
-        "model": final_state.get('model_name', model_name),
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}],
+        "model": (record.final_state or {}).get('model_name', model_name),
     })
 
 

@@ -24,6 +24,7 @@ class PaintCanvas(CanvasTools, QWidget):
     context_requested = Signal(object)
     sample_requested = Signal(object)
     tool_changed = Signal(str)
+    temporary_tool_changed = Signal(str)
     text_layer_selected = Signal(str)
     area_selected = Signal(object)
     camera_changed = Signal()
@@ -50,6 +51,7 @@ class PaintCanvas(CanvasTools, QWidget):
         self.center = QPointF(0, 0)
         self._space = False
         self._pan = None
+        self._temporary_picker = False
         self._anchor = None
         self.selection = None
         self.export_mode = False
@@ -335,6 +337,31 @@ class PaintCanvas(CanvasTools, QWidget):
             priority=1,
         )
 
+    def _reset_temporary_picker(self):
+        if self._temporary_picker:
+            self._temporary_picker = False
+            self.temporary_tool_changed.emit(self.tool)
+            if self._pan is None and not self._space:
+                self.setCursor(Qt.IBeamCursor if self.tool == "text" else Qt.ArrowCursor)
+
+    def _sync_temporary_picker(self, modifiers):
+        enabled = bool(
+            modifiers & Qt.ControlModifier
+            and self.tool in ("brush", "fill", "rectangle", "ellipse", "line")
+            and self.meta and self.edit_enabled and not self.export_mode
+            and self._text_box is None and self._gesture is None
+            and self._pan is None and not self._space
+        )
+        if enabled == self._temporary_picker:
+            return
+        self._temporary_picker = enabled
+        self.temporary_tool_changed.emit("picker" if enabled else self.tool)
+        self.setCursor(Qt.CrossCursor if enabled else Qt.ArrowCursor)
+
+    def set_tool(self, tool):
+        self._reset_temporary_picker()
+        super().set_tool(tool)
+
     def release(self):
         self.release_tools()
         self.pause_fetch()
@@ -349,6 +376,7 @@ class PaintCanvas(CanvasTools, QWidget):
         self._fetch_timer.start(0)
 
     def hideEvent(self, event):
+        self._reset_temporary_picker()
         self.release()
         self._edge_images.clear()
         self._edge_bytes = 0
@@ -370,6 +398,7 @@ class PaintCanvas(CanvasTools, QWidget):
 
     def mousePressEvent(self, event):
         self.setFocus()
+        self._sync_temporary_picker(event.modifiers())
         if event.button() == Qt.MiddleButton or (
             event.button() == Qt.LeftButton and self._space
         ):
@@ -386,6 +415,7 @@ class PaintCanvas(CanvasTools, QWidget):
                 super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        self._sync_temporary_picker(event.modifiers())
         if self._pan is not None:
             self.center -= (event.position() - self._pan) / self.zoom
             self._pan = event.position()
@@ -411,6 +441,7 @@ class PaintCanvas(CanvasTools, QWidget):
         )
 
     def mouseReleaseEvent(self, event):
+        self._sync_temporary_picker(event.modifiers())
         if self._pan is not None and event.button() in (Qt.LeftButton, Qt.MiddleButton):
             self._pan = None
             self.setCursor(Qt.CrossCursor if self.export_mode else Qt.IBeamCursor if self.tool == "text" else Qt.ArrowCursor)
@@ -460,6 +491,10 @@ class PaintCanvas(CanvasTools, QWidget):
 
     def keyPressEvent(self, event):
         from PySide6.QtGui import QKeySequence
+        if event.key() == Qt.Key_Control:
+            self._sync_temporary_picker(event.modifiers() | Qt.ControlModifier)
+            event.accept()
+            return
         if self._text_box is None and self.meta and self.edit_enabled:
             if event.matches(QKeySequence.Paste):
                 if self.paste_images():
@@ -489,6 +524,10 @@ class PaintCanvas(CanvasTools, QWidget):
         event.accept()
 
     def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_Control:
+            self._sync_temporary_picker(event.modifiers() & ~Qt.ControlModifier)
+            event.accept()
+            return
         if event.key() == Qt.Key_Space and not event.isAutoRepeat():
             self._space = False
             if self._pan is None:
@@ -498,6 +537,7 @@ class PaintCanvas(CanvasTools, QWidget):
             super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
+        self._reset_temporary_picker()
         self._pointer_samples.release()
         self._space = False
         self._pan = None
@@ -784,6 +824,12 @@ class PaintCanvas(CanvasTools, QWidget):
         painter.restore()
 
     def _paint_guides(self, painter, region=None):
+        # Live stroke and fallback tiles can repaint the guides after the
+        # cached artwork. Clip *both* dots and axes to their own tile region;
+        # without this, each live tile repaints full-canvas axes over old ink.
+        painter.save()
+        if region is not None:
+            painter.setClipRect(region, Qt.IntersectClip)
         ratio = self.devicePixelRatioF()
         snap = lambda value: (math.floor(value * ratio) + 0.5) / ratio
         paper = background_colour(self.meta)
@@ -843,6 +889,7 @@ class PaintCanvas(CanvasTools, QWidget):
             painter.drawLine(QPointF(0, y), QPointF(self.width(), y))
             painter.drawLine(QPointF(x, 0), QPointF(x, self.height()))
             painter.restore()
+        painter.restore()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton and self.edit_enabled and not self.export_mode and self.meta:

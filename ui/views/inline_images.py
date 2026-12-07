@@ -149,23 +149,26 @@ class InlineImageWidget(QWidget):
                         'border:1px solid @border.subtle@;border-radius:0;padding:0;}'
                         'QToolButton:hover {background:@control.hover@;}'
                         'QToolButton:pressed,QToolButton:checked {background:@control.selected@;}')
-        apply_style(self.close_button, button_style)
+        image_action_style = ('QToolButton {color:@text.primary@;background:transparent;'
+                              'border:none;border-radius:0;padding:0;}'
+                              'QToolButton:hover {color:@accent.primary@;background:transparent;}'
+                              'QToolButton:pressed {color:@accent.primary@;background:transparent;}')
+        apply_style(self.close_button, image_action_style)
         self.close_button.clicked.connect(self.remove_requested)
         self.close_button.hide()
         self.copy_button = QToolButton(self)
         set_icon(self.copy_button, 'copy', size=18)
-        self._copy_feedback_timer = QTimer(self)
-        self._copy_feedback_timer.setSingleShot(True)
-        self._copy_feedback_timer.setInterval(1500)
-        self._copy_feedback_timer.setTimerType(Qt.PreciseTimer)
-        self._copy_feedback_timer.timeout.connect(self._reset_copy_icon)
         self.copy_button.setIconSize(QSize(18, 18))
         set_text(self.copy_button, 'ui.inline_images.copy_image_to_clipboard_fca6', setter='setToolTip')
         self.copy_button.setFixedSize(26, 26)
         self.copy_button.setCursor(Qt.PointingHandCursor)
         self.copy_button.setFocusPolicy(Qt.NoFocus)
-        apply_style(self.copy_button, button_style)
-        self.copy_button.clicked.connect(self.copy_image)
+        apply_style(self.copy_button, image_action_style)
+        from ui.widgets.copy_feedback import attach_copy_feedback
+        self._copy_feedback = attach_copy_feedback(
+            self.copy_button, self.copy_image, idle_icon='copy', icon_size=18,
+            idle_tooltip=lambda: set_text(self.copy_button, 'ui.inline_images.copy_image_to_clipboard_fca6', setter='setToolTip'))
+        self.copy_button.clicked.connect(self._copy_feedback.action)
         self.copy_button.setEnabled(not self.pixmap.isNull())
         self.copy_button.hide()
 
@@ -243,11 +246,6 @@ class InlineImageWidget(QWidget):
             # pixels when available so translucent colours survive copying.
             image = QImage(str(self.source_path)) if self.source_path else QImage()
             QApplication.clipboard().setImage(image if not image.isNull() else self.pixmap.toImage())
-            set_icon(self.copy_button, 'check', size=18)
-            self._copy_feedback_timer.start()
-
-    def _reset_copy_icon(self):
-        set_icon(self.copy_button, 'copy', size=18)
 
     def extent(self, available):
         available = max(1, int(available))

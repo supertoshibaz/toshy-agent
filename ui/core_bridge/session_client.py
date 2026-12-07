@@ -247,22 +247,21 @@ class SessionApiClient:
             json={"metadata": metadata, "branch": branch},
         )
 
-    def replace_messages(self, session_id: str, messages: List[BaseMessage], branch: str = "main", *, preserve_prefix=0, prefix_anchor=None) -> Dict[str, Any]:
+    def replace_messages(self, session_id: str, messages: List[BaseMessage], branch: str = "main", *,
+                         preserve_prefix=0, prefix_anchor=None, base_revision=None,
+                         allow_truncate=False) -> Dict[str, Any]:
         return self._request(
             "PUT",
             f"/v1/sessions/{session_id}/messages",
             json={"messages": [message_to_dict(message) for message in messages], "branch": branch,
-                  'preserve_prefix': preserve_prefix, 'prefix_anchor': prefix_anchor},
+                  'preserve_prefix': preserve_prefix, 'prefix_anchor': prefix_anchor,
+                  'base_revision': base_revision, 'allow_truncate': bool(allow_truncate)},
         )
 
-    def move_selection(self, session_id, *, branch, snapshot, selected, remaining,
-                       destination_session, destination_branch='main', new_branch=False):
-        return self._request('POST', f'/v1/sessions/{session_id}/messages/move-selection', timeout=120.0,
-            json={'branch': branch, 'snapshot': [message_to_dict(m) for m in snapshot],
-                  'selected': [message_to_dict(m) for m in selected],
-                  'remaining': [message_to_dict(m) for m in remaining],
-                  'destination_session': destination_session, 'destination_branch': destination_branch,
-                  'new_branch': new_branch})
+    def branch_revision(self, session_id: str, branch: str = "main") -> int:
+        data = self._request("GET", f"/v1/sessions/{session_id}/revision",
+                             params={'branch': branch})
+        return int(data.get('revision') or 0)
 
     def rename_session(self, session_id: str, new_name: str) -> Dict[str, Any]:
         return self._request("PATCH", f"/v1/sessions/{session_id}", json={"new_name": new_name})

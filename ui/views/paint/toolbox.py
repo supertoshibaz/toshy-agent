@@ -679,6 +679,11 @@ class ToolControls(QWidget):
         else:
             bind_caption(self.hex, self.wheel.colour.name())
 
+    def preview_tool(self, name):
+        """Reflect Ctrl's picker override without changing the saved tool."""
+        for key, button in self.buttons.items():
+            button.setChecked(key == name)
+
     def choose(self, name, emit=True):
         self.current_tool = name
         self._save_timer.start(200)

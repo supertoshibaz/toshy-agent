@@ -21,6 +21,7 @@ from ui.widgets.resource_list import ResourceList, ResourceItem
 from ui.core_bridge.module_manager import ModuleConfigSync
 from ui.core_bridge.process_manager import core_process
 from ui.core_bridge.async_runner import AsyncRunner
+from ui.core_bridge.errors import describe_core_error
 from ui.widgets import inline_editor as inline
 from ui.widgets.mcp_widget import McpWidget
 
@@ -752,7 +753,7 @@ class ModuleView(QWidget):
             bind_caption(self.kb_status, tr('ui.caption.09f0af8e8040') + str(len(result['documents'])))
         def failed(error):
             if generation == self._kb_temp_generation and module == self.module:
-                bind_caption(self.kb_status, str(error))
+                bind_caption(self.kb_status, describe_core_error(error))
         self.runner.submit(read, done, failed)
 
     def _refresh_embedding_info(self):
@@ -801,7 +802,7 @@ class ModuleView(QWidget):
             self.create_kb_btn.setEnabled(True); bind_caption(self.kb_status, result.get('message', tr('ui.caption.5e83beef3dca')))
             self.reload()
         def error(exc):
-            self.create_kb_btn.setEnabled(True); bind_caption(self.kb_status, str(exc))
+            self.create_kb_btn.setEnabled(True); bind_caption(self.kb_status, describe_core_error(exc))
         self.runner.submit(lambda: self._kb_request('create', payload), done, error)
 
     def import_database(self):

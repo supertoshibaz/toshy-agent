@@ -5,6 +5,7 @@ from ui.i18n import bind_caption, tr, localize, set_text
 import asyncio
 from urllib.parse import urlsplit, urlunsplit
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
@@ -40,9 +41,15 @@ class WebSearchSettingsPage(SettingsPage):
         )
         self.runner = AsyncRunner(self)
         self._busy = False
+        self._pending_autosave = False
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(650)
+        self._save_timer.timeout.connect(self._autosave)
         self._forget_password = False
         self._saved = normalize_settings({})
         self._applying = False
+        self._mirroring = False
         self._https_values = ("", 0)
         self.enabled = localize(QCheckBox('', self), 'ui.settings.use_proxy_6d44')
         self.add_row(
@@ -242,11 +249,8 @@ class WebSearchSettingsPage(SettingsPage):
         actions = QWidget(self)
         row = QHBoxLayout(actions)
         row.setContentsMargins(0, 0, 0, 0)
-        self.save_button = localize(QPushButton('', actions), 'ui.settings.save_b4d3')
         self.test_button = localize(QPushButton('', actions), 'ui.settings.test_connection_d6d8')
-        self.save_button.clicked.connect(self.save)
         self.test_button.clicked.connect(self.test)
-        row.addWidget(self.save_button)
         row.addWidget(self.test_button)
         self.add_row(
             SettingRow(
@@ -273,7 +277,36 @@ class WebSearchSettingsPage(SettingsPage):
                 host.textChanged.connect(self._mirror_http)
                 port.valueChanged.connect(self._mirror_http)
         self.username.textChanged.connect(self._password_placeholder)
+        self._install_autosave()
         self._update_enabled()
+
+    def _install_autosave(self):
+        for control in (self.enabled, self.same_proxy, self.remote_dns,
+                        self.browser_enabled):
+            control.toggled.connect(self._queue_autosave)
+        for control in (self.username, self.password, self.browser_path):
+            control.textChanged.connect(self._queue_autosave)
+        for host, port in self.proxies.values():
+            host.textChanged.connect(self._queue_autosave)
+            port.valueChanged.connect(self._queue_autosave)
+        for control in (*self.crawler_controls.values(), self.browser_timeout):
+            control.valueChanged.connect(self._queue_autosave)
+
+    def _queue_autosave(self, *_):
+        if not self._applying and not self._mirroring:
+            self._save_timer.start()
+
+    def _autosave(self):
+        if self._busy:
+            self._pending_autosave = True
+        else:
+            self.save()
+
+    def hideEvent(self, event):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._autosave()
+        super().hideEvent(event)
 
     def _apply(self, settings):
         self._applying = True
@@ -302,7 +335,11 @@ class WebSearchSettingsPage(SettingsPage):
                 control.setValue(settings["crawler"][key])
         finally:
             self._applying = False
-        self._mirror_http()
+        self._mirroring = True
+        try:
+            self._mirror_http()
+        finally:
+            self._mirroring = False
         self._password_placeholder()
 
     def _choose_browser(self):
@@ -353,7 +390,7 @@ class WebSearchSettingsPage(SettingsPage):
         self._forget_password = True
         self.password.clear()
         self._password_placeholder()
-        set_text(self.status, 'ui.settings.the_password_will_be_deleted_when_6438')
+        self._queue_autosave()
 
     def _update_enabled(self, *args):
         self.enabled.setEnabled(not self._busy)
@@ -372,7 +409,6 @@ class WebSearchSettingsPage(SettingsPage):
             self.test_button,
         ):
             control.setEnabled(active)
-        self.save_button.setEnabled(not self._busy)
         for control in self.crawler_controls.values():
             control.setEnabled(not self._busy)
         self.browser_enabled.setEnabled(not self._busy)
@@ -440,11 +476,17 @@ class WebSearchSettingsPage(SettingsPage):
             self._busy = False
             callback(result)
             self._update_enabled()
+            if self._pending_autosave:
+                self._pending_autosave = False
+                self._save_timer.start()
 
         def failed(error):
             self._busy = False
             self._update_enabled()
             bind_caption(self.status, str(error))
+            if self._pending_autosave:
+                self._pending_autosave = False
+                self._save_timer.start()
 
         self.runner.submit(lambda: operation(settings, password), done, failed)
 

@@ -14,6 +14,27 @@ from .engine import Installer, python_in
 from .network import Network, ReleaseError
 
 
+def _browser_installed(root):
+    """True when a private Chromium already exists somewhere under *root*.
+
+    Covers the managed-runtime layout (``elements/managed/<hash>/elements/
+    browsers``) as well as the classic ``elements/browsers`` layout, which the
+    plain ``installed.json`` path check alone would miss.
+    """
+    from .web_search_settings import browser_executable, browser_root
+    state = layout.read_json(root / 'installation.json')
+    if browser_executable(browser_root(root, state.get('current'))) is not None:
+        return True
+    if browser_executable(browser_root(root)) is not None:
+        return True
+    managed = root / 'elements/managed'
+    try:
+        entries = list(managed.glob('*/elements/browsers'))
+    except OSError:
+        entries = []
+    return any(browser_executable(entry) is not None for entry in entries)
+
+
 def gui(root, arguments=()):
     journal = layout.read_json(Path(root) / 'transaction.json')
     trial_token = os.environ.get('TOSHY_UPDATE_READY_TOKEN')
@@ -235,8 +256,7 @@ def main(argv=None):
                 previous_components = layout.read_json(root / 'installation.json').get('components', [])
                 for item, description in [('git', 'Git for file history'), ('docker', 'Docker for isolated terminals'), ('browser', 'local Chromium in elements/browsers for browser tools'),
                                           ('ocr', 'local OCR for scanned PDFs and images (English/Russian, stored in elements/ocr; no system installation)')]:
-                    if item == 'browser' and ('browser' in previous_components
-                            or (layout.data_root(root) / 'elements/browsers/installed.json').is_file()):
+                    if item == 'browser' and ('browser' in previous_components or _browser_installed(root)):
                         print('Local Chromium enabled: elements/browsers', flush=True)
                         components.append('browser')
                         continue

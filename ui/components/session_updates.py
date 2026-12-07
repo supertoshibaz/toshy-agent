@@ -8,10 +8,24 @@ from shiboken6 import isValid
 
 from ui.app_state import app_state
 from ui.event_bus import event_bus
-from ui.generation_status import generation_status, STATES
+from ui.generation_status import generation_status, STATES, MARK_COLOR
 from ui.i18n import i18n, tr, set_text
 from ui.styles.binding import apply_style, watch_paint
 from ui.themes.manager import theme_manager
+
+
+def _overlay_host(widget):
+    """Return the surface an overlay should be parented to.
+
+    The session panel is a child overlay of the main window's central widget, so
+    its position is computed in that widget's coordinates and does not depend on
+    the windowing system (which ignores move() on Wayland).
+    """
+    window = widget.window()
+    central = getattr(window, 'centralWidget', None)
+    central = central() if callable(central) else None
+    return central if central is not None else window
+
 
 STATUS_KEYS = {
     'running': 'ui.caption.61f5c7e1a025',
@@ -42,14 +56,18 @@ class SessionUpdateButton(QPushButton):
 
 class SessionUpdatesPopup(QFrame):
     def __init__(self, anchor):
-        # Interactive controls need a tool window, not a native tooltip that
-        # Windows can dismiss as soon as the user presses a button.
-        super().__init__(anchor, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        # This panel contains interactive controls; it used to be a native tool
+        # window, but on Wayland that type ignores move() and the panel landed in
+        # the centre of the screen. It is now a child overlay positioned inside
+        # the main window, like SearchReplacePopup, so placement no longer depends
+        # on the windowing system.
+        super().__init__()
         self.anchor = anchor
         self.setObjectName('SessionUpdatesPopup')
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_StyledBackground, True)
         watch_paint(self)
+        self.hide()
         apply_style(self, '''
             QFrame#SessionUpdatesPopup {background:transparent;border:0;}
             QLabel {background:transparent;border:0;}
@@ -116,15 +134,19 @@ class SessionUpdatesPopup(QFrame):
             content.setContentsMargins(8, 7, 8, 7)
             content.setSpacing(3)
             title = app_state.display_session(*key)
-            status = tr(STATUS_KEYS[state])
-            row.setAccessibleName(title + ': ' + status)
-            row.setToolTip(title + '\n' + status)
-            for text in (title, status):
+            # Строка метки устроена как строка статуса, но живёт до снятия вручную.
+            is_mark = state == 'mark'
+            detail = self.anchor.marks.get(key, '') if is_mark else tr(STATUS_KEYS[state])
+            color = MARK_COLOR if is_mark else STATES[state][0]
+            summary = title + ' · ' + detail
+            row.setAccessibleName(summary)
+            row.setToolTip(title + '\n' + detail)
+            for text in (title, detail):
                 label = QLabel(text, row)
                 label.setTextFormat(Qt.PlainText)
                 label.setWordWrap(True)
                 label.setAttribute(Qt.WA_TransparentForMouseEvents)
-                label.setStyleSheet('background:transparent;border:0;color:' + STATES[state][0] + ';font-size:12px;')
+                label.setStyleSheet('background:transparent;border:0;color:' + color + ';font-size:12px;')
                 content.addWidget(label)
             row.clicked.connect(lambda _checked=False, target=key: self.open_session(target))
             card_layout.addWidget(row, 1)
@@ -134,7 +156,12 @@ class SessionUpdatesPopup(QFrame):
             read.setCursor(Qt.PointingHandCursor)
             set_text(read, 'ui.session_updates.mark_read', setter='setToolTip')
             set_icon(read, 'eye', size=18)
-            read.clicked.connect(lambda _checked=False, target=key: self.anchor.mark_read([target]))
+            if is_mark:
+                read.clicked.connect(
+                    lambda _checked=False, target=key: event_bus.session_mark_clear_requested.emit(*target)
+                )
+            else:
+                read.clicked.connect(lambda _checked=False, target=key: self.anchor.mark_read([target]))
             card_layout.addWidget(read, 0, Qt.AlignVCenter)
             self.rows.addWidget(card)
         self.rows.addStretch(1)
@@ -146,13 +173,17 @@ class SessionUpdatesPopup(QFrame):
         event_bus.switch_view_tab_requested.emit(0)
 
     def place(self):
-        available = self.anchor.screen().availableGeometry().adjusted(8, 8, -8, -8)
-        # Both popups use the same measured size, including screen limits.
-        self.setFixedSize(self.anchor.reference.popup_size())
-        point = self.anchor.mapToGlobal(QPoint(self.anchor.width() // 2, self.anchor.height() + 6))
-        x = max(available.left(), min(point.x() - self.width() // 2, available.right() - self.width() + 1))
-        y = max(available.top(), min(point.y(), available.bottom() - self.height() + 1))
+        host = _overlay_host(self.anchor)
+        if self.parentWidget() is not host:
+            self.setParent(host)
+        area = host.rect().adjusted(8, 8, -8, -8)
+        size = self.anchor.reference.popup_size()
+        self.setFixedSize(min(size.width(), area.width()), min(size.height(), area.height()))
+        point = self.anchor.mapTo(host, QPoint(self.anchor.width() // 2, self.anchor.height() + 6))
+        x = max(area.left(), min(point.x() - self.width() // 2, area.right() - self.width() + 1))
+        y = max(area.top(), min(point.y(), area.bottom() - self.height() + 1))
         self.move(x, y)
+        self.raise_()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -177,6 +208,8 @@ class SessionUpdatesLabel(QLabel):
         self.source = status_source if status_source is not None else generation_status
         self.updates = {key: value for key, value in self.source.states.items()
                         if key not in self.source.seen and key not in self.source.acknowledged and value[0] in STATES}
+        # Метки живут отдельно от статусов: их не сбрасывают seen/acknowledged.
+        self.marks = {key: text for key, text in app_state.session_marks.items() if text}
         self.view_index = self.source.view_index
         self._popup = None
         self._state_color = None
@@ -198,6 +231,7 @@ class SessionUpdatesLabel(QLabel):
         self.source.changed.connect(self._changed)
         app_state.session_changed.connect(self._viewed)
         app_state.titles_changed.connect(self.render)
+        app_state.marks_changed.connect(self._marks_changed)
         event_bus.workspace_view_changed.connect(self._select_view)
         event_bus.session_renamed.connect(self._rename_session)
         event_bus.branch_renamed.connect(self._rename_branch)
@@ -213,7 +247,17 @@ class SessionUpdatesLabel(QLabel):
         self.render()
 
     def pending(self):
-        return sorted(self.updates.items(), key=lambda item: item[1][1], reverse=True)
+        """Статусы сверху (свежие первыми), метки — стабильно после них."""
+        statuses = sorted(self.updates.items(), key=lambda item: item[1][1], reverse=True)
+        marks = [(key, ('mark', 0)) for key in sorted(self.marks)]
+        return statuses + marks
+
+    def _marks_changed(self, *_):
+        marks = {key: text for key, text in app_state.session_marks.items() if text}
+        if marks == self.marks:
+            return
+        self.marks = marks
+        self.render()
 
     def _changed(self, session, branch, state):
         key = (session, branch or 'main')
@@ -247,18 +291,20 @@ class SessionUpdatesLabel(QLabel):
         pending = self.pending()
         if pending:
             key, (state, _order) = pending[0]
-            full = app_state.display_session(*key) + ' · ' + tr(STATUS_KEYS[state])
+            is_mark = state == 'mark'
+            detail = self.marks.get(key, '') if is_mark else tr(STATUS_KEYS[state])
+            color = MARK_COLOR if is_mark else STATES[state][0]
+            full = app_state.display_session(*key) + ' · ' + detail
             self.setAccessibleName(full)
-            color = STATES[state][0]
             if color != self._state_color:
                 self._state_color = color
                 self.setStyleSheet('#TopBarSessionUpdates {background:transparent;border:0;color:' + color + ';font-size:12px;}')
             metrics = self.fontMetrics()
             available = max(0, self.width() - 10)
-            suffix = ' · ' + tr(STATUS_KEYS[state])
+            suffix = ' · ' + detail
             title_width = available - metrics.horizontalAdvance(suffix)
             text = (metrics.elidedText(app_state.display_session(*key), Qt.ElideRight, title_width) + suffix
-                    if title_width >= 20 else metrics.elidedText(tr(STATUS_KEYS[state]), Qt.ElideRight, available))
+                    if title_width >= 20 else metrics.elidedText(detail, Qt.ElideRight, available))
             self.setText(text)
             width = min(available, metrics.horizontalAdvance(text))
             group_width = width
@@ -286,8 +332,11 @@ class SessionUpdatesLabel(QLabel):
             painter.drawText(self._text_rect, Qt.AlignCenter, self.text())
 
     def _update_text_hover(self, point):
-        self.setCursor(Qt.PointingHandCursor if self.updates and self._text_rect.contains(point) else Qt.ArrowCursor)
-        if self.updates and self._text_rect.contains(point):
+        # Метка без статуса тоже должна открывать попап, поэтому проверяем
+        # объединённый список, а не только untracked-статусы.
+        available = bool(self.pending())
+        self.setCursor(Qt.PointingHandCursor if available and self._text_rect.contains(point) else Qt.ArrowCursor)
+        if available and self._text_rect.contains(point):
             self._hide_timer.stop()
             if (self._popup is None or not self._popup.isVisible()) and not self._hover_timer.isActive():
                 self._hover_timer.start()
@@ -310,7 +359,7 @@ class SessionUpdatesLabel(QLabel):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self.updates and self._text_rect.contains(event.position().toPoint()):
+        if event.button() == Qt.LeftButton and self.pending() and self._text_rect.contains(event.position().toPoint()):
             self.show_popup()
             event.accept()
             return
@@ -318,7 +367,7 @@ class SessionUpdatesLabel(QLabel):
 
     def show_popup(self):
         self._hover_timer.stop()
-        if not self.isVisible() or not self.updates or not self._text_rect.contains(self.mapFromGlobal(QCursor.pos())):
+        if not self.isVisible() or not self.pending() or not self._text_rect.contains(self.mapFromGlobal(QCursor.pos())):
             return
         if self._popup is None:
             self._popup = SessionUpdatesPopup(self)

@@ -32,6 +32,22 @@ def load_settings():
     return _settings_from_config(_read_config())
 
 
+def profile_exists(connection_id) -> bool:
+    identity = str(connection_id or '')
+    if not identity:
+        return False
+    return any(item.get('id') == identity for item in load_settings()['connections'])
+
+
+def resolve_profile_id(preferred='') -> str:
+    """Valid existing profile: preferred → default selected → ''."""
+    identity = str(preferred or '')
+    if profile_exists(identity):
+        return identity
+    selected = str(load_settings().get('selected') or '')
+    return selected if profile_exists(selected) else ''
+
+
 def _settings_from_config(config):
     settings = copy.deepcopy(config.get('model_api') or {})
     settings.setdefault('mode', 'local')
@@ -140,6 +156,8 @@ def validate_connection(connection, allow_empty=False):
         parsed = urlsplit(url)
         if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError('Укажите HTTP(S) URL API без логина и пароля в адресе.')
+        if parsed.hostname in {'0.0.0.0', '::', '[::]'}:
+            raise ValueError('Укажите адрес, к которому подключается клиент (например 127.0.0.1), а не адрес bind 0.0.0.0.')
         if parsed.query or parsed.fragment:
             raise ValueError('URL API должен быть базовым адресом без параметров и фрагмента.')
     if connection.get('mode', 'api') not in {'local', 'api'}:
@@ -255,6 +273,9 @@ def snapshot(fallback_url='', fallback_model='', *, allow_missing_model=False, c
         if (not identity and not settings['connections']
                 and (config.get('model_api') or {}).get('profile_schema') != 2):
             return ModelConnection('local', fallback_url.rstrip('/'), fallback_model)
+        identity_text = str(identity or '')
+        if identity_text:
+            raise ValueError(f"Model profile '{identity_text}' is unavailable (deleted or misconfigured).\nSelect a profile in chat or configure a default profile in API settings.")
         raise ValueError('Model profile is unavailable. Select a profile in chat or configure a default profile in API settings.')
     from core.model_providers import provider_for
     provider = provider_for(connection)
@@ -273,7 +294,7 @@ def snapshot(fallback_url='', fallback_model='', *, allow_missing_model=False, c
                            copy.deepcopy(connection), key)
 
 
-def push_runtime_keys(clear=(), *, connection_id=None):
+def push_runtime_keys(clear=(), *, connection_id=None, base_url=''):
     """GUI and core are separate processes. Transfer ephemeral keys over the
     authenticated loopback API; retries happen before the next generation."""
     known = {item['id'] for item in load_settings()['connections']}
@@ -283,8 +304,9 @@ def push_runtime_keys(clear=(), *, connection_id=None):
         return
     from core.security import auth_headers
     import httpx
+    base = (base_url or 'http://127.0.0.1:5000').rstrip('/')
     with httpx.Client(trust_env=False, timeout=5) as client:
-        response = client.post('http://127.0.0.1:5000/v1/model/credentials',
+        response = client.post(base + '/v1/model/credentials',
                                json={'keys': keys, 'clear': list(clear)}, headers=auth_headers())
         response.raise_for_status()
 

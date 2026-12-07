@@ -11,7 +11,7 @@ from typing import List, Dict, Any, Tuple, Optional
 from pathlib import Path
 from langchain_core.messages import BaseMessage, messages_from_dict, message_to_dict
 from core.paths import APP_PATHS
-from core.sqlite_storage import SQLiteStore
+from core.sqlite_storage import SQLiteStore, RevisionConflict
 from core.context import sanitize_session_id
 from core.attachments import AttachmentError, inspect_attachment_path, _safe_filename
 
@@ -71,6 +71,10 @@ class SessionManager:
     def _get_active_branch_name(self, session_id: str) -> str:
         payload = self.storage(session_id).read_branch_header("main")
         return (payload or {}).get("metadata", {}).get("active_branch", "main")
+
+    def branch_revision(self, session_id: str, branch=None) -> int:
+        active = self.clean_branch_name(branch or self._get_active_branch_name(session_id))
+        return self.storage(session_id).read_branch_revision(active)
 
     def _set_active_branch_name(self, session_id: str, branch_name: str):
         self.storage(session_id).activate(self.clean_branch_name(branch_name))
@@ -274,7 +278,7 @@ class SessionManager:
         metadata['active_branch'] = active
         return messages, metadata, active, {'before': data['before'], 'total': data['total']}
 
-    def save_session(self, session_id: str, messages: List[BaseMessage], metadata: Dict[str, Any], branch=None):
+    def save_session(self, session_id: str, messages: List[BaseMessage], metadata: Dict[str, Any], branch=None, *, expected_revision=None):
         from core.interrupted_context import freeze_interrupted_notes
         freeze_interrupted_notes(messages)
         active = self.clean_branch_name(branch or metadata.get("active_branch") or self._get_active_branch_name(session_id))
@@ -331,12 +335,17 @@ class SessionManager:
                 payload.setdefault("parent_branch", "main")
                 payload.setdefault("fork_message_index", 0)
                 payload.setdefault("created_at", datetime.now().isoformat())
-            store.write_branch(active, payload, activate=True)
+            revision = store.write_branch(active, payload, activate=True,
+                                          expected_revision=expected_revision)
             from core.logger import core_logger
             run_id = next((m.additional_kwargs.get('run_state', {}).get('run_id', '') for m in reversed(messages)
                            if m.additional_kwargs.get('run_state')), '')
             core_logger.event('storage', 'SESSION_SAVE', f'Saved {len(messages)} messages',
-                context={'session_id': session_id, 'branch': active, 'run_id': run_id}, details={'path': str(store.path)})
+                context={'session_id': session_id, 'branch': active, 'run_id': run_id},
+                details={'path': str(store.path), 'revision': revision})
+            return revision
+        except RevisionConflict:
+            raise
         except Exception as error:
             raise RuntimeError(f"Ошибка сохранения ветки '{active}': {error}") from error
 
@@ -1234,6 +1243,7 @@ class SessionManager:
                     item = dict(branch_info)
                     if branch_name == "main":
                         item.update({
+                            "custom_mark": str(main_metadata.get('custom_mark') or ''),
                             "updated_at": updated_at,
                             "recent_user_messages": recent_user_messages(main_messages),
                             "memory_mode": effective["memory_mode"],
@@ -1253,6 +1263,7 @@ class SessionManager:
                         )
                         branch_updated = datetime.fromtimestamp(modified[branch_name]).isoformat()
                         item.update({
+                            "custom_mark": str(branch_metadata.get('custom_mark') or ''),
                             "updated_at": branch_updated,
                             "recent_user_messages": recent_user_messages(branch_messages),
                             "memory_mode": branch_effective["memory_mode"],
@@ -1269,6 +1280,7 @@ class SessionManager:
                 sessions.append({
                     "session_id": session_id,
                     "title": next((b['title'] for b in branch_items if b['name']=='main'), session_id),
+                    "custom_mark": str(main_metadata.get('custom_mark') or ''),
                     "folder_id": catalog["session_folders"].get(session_id),
                     "active_branch": active_branch,
                     "memory_mode": effective["memory_mode"],
@@ -1296,6 +1308,7 @@ class SessionManager:
                 sessions.append({
                     "session_id": session_id,
                     "error": str(error),
+                    "custom_mark": "",
                     "folder_id": catalog["session_folders"].get(session_id),
                 })
         return {"folders": folders, "sessions": sessions}
@@ -1311,6 +1324,28 @@ class SessionManager:
         while f"session_{idx}" in existing:
             idx += 1
         return f"session_{idx}"
+
+    def new_session_id(self, now=None) -> str:
+        """Читаемый идентификатор папки вида session-YYYYMMDD-<6 символов base36>.
+
+        Идентификатор используется только внутри: в интерфейсе показывается
+        номер сессии проекта. Набор символов ограничен [a-z0-9-], иначе
+        rename_session вычистит название папки.
+        """
+        alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+        moment = now or datetime.now()
+        stamp = moment.strftime('%Y%m%d')
+        existing = set(self.list_sessions())
+        for _ in range(10):
+            value = uuid.uuid4().int
+            suffix = ''
+            while len(suffix) < 6:
+                value, remainder = divmod(value, 36)
+                suffix = alphabet[remainder] + suffix
+            candidate = f"session-{stamp}-{suffix}"
+            if candidate not in existing:
+                return candidate
+        return f"session-{stamp}-{uuid.uuid4().hex[:6]}"
 
     def get_next_project_session_number(self, folder_id=None) -> int:
         """Number new chats within the root project, including its subfolders.

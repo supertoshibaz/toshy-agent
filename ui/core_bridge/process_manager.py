@@ -50,6 +50,7 @@ class CoreProcessManager(QObject):
         self._health_check_in_flight = False
         self._health_generation = 0
         self._health_failures = 0
+        self._auth_failed = False
         self._stop_requested = False
         self._diagnostic_tail = ''
         self.failure_details = ''
@@ -282,11 +283,26 @@ class CoreProcessManager(QObject):
 
     def _probe_server(self) -> bool | None:
         try:
+            from core.logger import core_logger
             with core_http_client(self.base_url, timeout=1.5) as client:
                 res = client.get(f"{self.base_url}/v1/models", headers=auth_headers(load_or_create_core_token()))
+                core_logger.event('core', 'HEALTH', f'status={res.status_code} url={self.base_url}')
+                if res.status_code in (401, 403):
+                    # The bearer token does not match this core. Keep the liveness
+                    # state untouched but surface the real cause instead of the
+                    # misleading offline hint.
+                    if not self._auth_failed:
+                        self._auth_failed = True
+                        from ui.i18n import tr
+                        self._set_failure_details(tr('ui.core_bridge.core_unauthorized_fc55ab945fa5'))
+                        self.status_changed.emit(False, "core_status_unauthorized")
+                    return None
                 if res.status_code >= 500 or res.status_code in {408, 429}:
                     return None
-                return res.status_code == 200 and res.json().get("service") == "toshy-core"
+                if res.status_code == 200 and res.json().get("service") == "toshy-core":
+                    self._auth_failed = False
+                    return True
+                return False
         except (httpx.TimeoutException, httpx.RemoteProtocolError):
             # A busy API or a lost health response does not prove that its
             # independently streaming generations have stopped.

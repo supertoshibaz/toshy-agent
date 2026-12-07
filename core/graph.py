@@ -605,7 +605,11 @@ class AgentCore:
                 "assistant response or a tool call. Continue the same turn now. Either call the "
                 "appropriate tool or provide the user-visible response. Do not stop after reasoning alone."
             )
-        schemas = frozen_request[1] if frozen_request else ([] if final_answer else self.registry.get_openai_tool_schemas(state["tool_snapshot"]))
+        # Cache-safe finalization: keep the normal tool schema block on the final
+        # pass too. Dropping it changes the rendered prompt prefix (chat templates
+        # render tools) and defeats KV/prompt caching. Tools are refused at the
+        # runtime gate (FINAL_ANSWER_ONLY_TOOL), not by removing the schemas.
+        schemas = frozen_request[1] if frozen_request else self.registry.get_openai_tool_schemas(state["tool_snapshot"])
         compressor = None if frozen_request else state.get('compressor')
         try:
             projected = (await compressor.preview(state['messages']) if final_answer and compressor is not None else
@@ -657,6 +661,21 @@ class AgentCore:
 
         model_base = history[:-1] if native_prefix else history
         model_request = request_snapshot(self.client, [SystemMessage(content=system_prompt), *model_base], schemas, context)
+        # Cache-safety verification hook (env-gated, off by default). Between a
+        # normal pass and a finalizing pass this hash must match apart from
+        # appended tail messages, and tools must be present in both.
+        import os as _os
+        if _os.environ.get('TOSHY_CACHE_DEBUG'):
+            try:
+                import hashlib as _hashlib, json as _json
+                prefix = _json.dumps({'system': system_prompt, 'tools': schemas,
+                                      'history': [str(getattr(m, 'content', '')) for m in model_base]},
+                                     ensure_ascii=False, sort_keys=True, default=str)
+                core_logger.debug('CACHE_PREFIX',
+                    f"run={context.run_id} finalizing={final_answer} "
+                    f"sha256={_hashlib.sha256(prefix.encode('utf-8')).hexdigest()} tools={len(schemas or [])}")
+            except Exception:
+                pass
         await self._emit(state, {'type': '_model_start', 'model_request': model_request, 'messages': [message_to_dict(m) for m in state['messages']],
                                  'steps_count': step - 1,
                                  'seed_partial': {'content': prefix_content, 'reasoning': prefix_reasoning,
@@ -923,7 +942,9 @@ class AgentCore:
         async def execute(call):
             name, args, call_id = call["name"], call["args"], call["id"]
             if finish_requested(state['context']):
-                return ToolMessage(content=BLOCKED_TOOL,tool_call_id=call_id,name=name),False
+                from core.reasoning_control import refusal_text, register_blocked_tool_round
+                register_blocked_tool_round(state['context'])
+                return ToolMessage(content=refusal_text(state['context']), tool_call_id=call_id, name=name), False
             journal = state.get("journal")
             if (
                 not getattr(state["tool_snapshot"].get(name), "repeat_after_interruption", False)
@@ -1060,7 +1081,14 @@ class AgentCore:
         if finish_requested(state['context']):
             last=state['messages'][-1]
             if last.additional_kwargs.get('final_answer'):return 'end'
-            return 'continue' if getattr(last,'tool_calls',None) else 'retry'
+            if getattr(last,'tool_calls',None):
+                from core.reasoning_control import blocked_tool_budget_left
+                if not blocked_tool_budget_left(state['context']):
+                    # The model kept requesting tools after being told they are
+                    # off. Stop re-entering it; finish with the streamed partial.
+                    return 'end'
+                return 'continue'
+            return 'retry'
         limit = state.get('max_steps', self.max_steps)
         if state["steps_count"] >= limit:
             core_logger.warn("GUARD", f"Step limit ({limit}) reached.")

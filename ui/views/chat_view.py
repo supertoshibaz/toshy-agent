@@ -11,6 +11,7 @@ import math
 import mimetypes
 import tempfile
 import time
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
@@ -30,6 +31,8 @@ from langchain_core.messages import HumanMessage, AIMessage
 from ui.event_bus import event_bus
 from ui.app_state import app_state
 from ui.core_bridge import ChatStreamWorker, SessionApiClient, core_process
+from ui.core_bridge.errors import describe_core_error
+from ui.core_bridge.run_client import run_api
 from ui.core_bridge.async_runner import AsyncRunner
 from core.attachments import AttachmentError, inspect_attachment_path, resolve_attachment_path
 from ui.views.chat_attachments import PendingAttachmentsPanel, MessageAttachmentsWidget
@@ -73,6 +76,9 @@ class MarkdownMessageWidget(QWidget):
         # height smaller than the rich-text paragraphs need to paint.
         self.layout.setSizeConstraint(QLayout.SetNoConstraint)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        policy = self.sizePolicy()
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
         self.setFixedHeight(0)
         self._target_height = 0
         self._height_width = None
@@ -156,12 +162,21 @@ class MarkdownMessageWidget(QWidget):
         self._sync_height()
 
     def _sync_height(self):
-        width = max(1, self.contentsRect().width())
+        width = self.contentsRect().width()
+        # A turn is rendered before it enters the feed, so its first width is
+        # Qt's pre-layout default. Pinning heights from that geometry leaves the
+        # text wrapped and clipped for a width the message will never have.
+        if width <= 1 or not self.isVisible():
+            self._height_width = None
+            return
+        width = max(1, width)
         self._height_width = width
         for index, part in enumerate(self._rendered_parts):
             item = self.layout.itemAt(index).widget()
             if isinstance(item, ChatProseView):
-                item.setFixedHeight(item.heightForWidth(width))
+                # The document may only wrap at the width it is painted at.
+                item.apply_wrap(max(1, item.viewport().width()))
+                item.setFixedHeight(item.heightForWidth(max(1, item.viewport().width())))
         measured = self.layout.totalHeightForWidth(width)
         self._target_height = max(0, measured if measured >= 0 else self.layout.sizeHint().height())
         if self.height() != self._target_height or self.minimumHeight() != self._target_height:
@@ -172,6 +187,11 @@ class MarkdownMessageWidget(QWidget):
         super().resizeEvent(event)
         if self._height_width != self.contentsRect().width():
             self._sync_height()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # The first real geometry arrives with the show/layout pass.
+        self._height_measure_timer.start(0)
 
     def event(self, event):
         result = super().event(event)
@@ -1349,6 +1369,27 @@ class UserMessageTurn(QFrame):
         self.main_layout.addWidget(self.tags_row)
         from ui.views.chat_presentation import install_actions
         install_actions(self, "user")
+        # The markdown above was measured before this turn joined the feed, so
+        # its width was still Qt's pre-layout default. Re-measure once the real
+        # width exists, independent of the order of Qt's layout events.
+        from ui.qt_deferred import defer
+        defer(0, self, self._settle_text_layout)
+
+    def _settle_text_layout(self):
+        """Re-measure the bubble text for the width the turn actually has."""
+        if not isValid(self) or not isValid(self.md_view):
+            return
+        self.md_view._height_width = None
+        self.md_view._height_measure_timer.start(0)
+        layout = self.layout()
+        if layout is not None:
+            layout.invalidate()
+        self.updateGeometry()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not event.spontaneous():
+            self._settle_text_layout()
 
     def enterEvent(self, event):
         self.actions_bar.refresh_visibility()
@@ -1641,6 +1682,16 @@ class AutoResizingTextEdit(InlineQuoteMixin, QTextEdit):
         new_height = max(self.min_height, min(doc_height, self.max_height))
         if self.height() != new_height:
             self.setFixedHeight(new_height)
+
+    def wheelEvent(self, event):
+        # Scroll the composer only when it has its own scroll range. Otherwise
+        # swallow the event so it never bubbles to ChatView/MainWindow and
+        # scrolls the message area (QTextEdit ignores the wheel with no range).
+        if self.verticalScrollBar().maximum() > 0:
+            super().wheelEvent(event)
+            event.accept()
+            return
+        event.accept()
 
     @staticmethod
     def _clipboard_has_attachment_payload() -> bool:
@@ -1973,6 +2024,9 @@ class ChatView(SessionHistoryMixin, QWidget):
         self._session_load_guard = {"generation": 0}
         self._session_loading = False
         self._model_change_pending = False
+        self._model_change_generation = 0
+        self._pending_profile_id = ''
+        self._profile_fallback_notified_keys = set()
         self._init_session_history()
         self._session_render_messages = None
         self._session_render_timer = QTimer(self)
@@ -1981,6 +2035,11 @@ class ChatView(SessionHistoryMixin, QWidget):
         self.session_write_runner = AsyncRunner(self, max_threads=1)
         self.attachment_runner = AsyncRunner(self, max_threads=1)
         self.task_status_runner = AsyncRunner(self, max_threads=1)
+        self.run_state_runner = AsyncRunner(self)
+        self.run_poll_timer = QTimer(self)
+        self.run_poll_timer.setInterval(3000)
+        self.run_poll_timer.timeout.connect(self._poll_runs)
+        self.run_poll_timer.start()
         self._pending_attachments: List[Dict[str, Any]] = []
         self._preparing_attachments = False
         self.setAcceptDrops(True)
@@ -1994,7 +2053,10 @@ class ChatView(SessionHistoryMixin, QWidget):
         self.messages_history: List[Dict[str, str]] = []
         self.current_worker: Optional[ChatStreamWorker] = None
         self._active_runs = {}
+        self._branch_revision = None    # версия истории, которую окно отрисовало
+        self._applying_remote = False   # идёт программная отрисовка истории
         self._detached_runs = set()
+        self._reported_runs = {}   # run_id -> применённый терминальный статус
         self.active_thought_turn: Optional[ThoughtMessageTurn] = None
         self.active_assistant_turn: Optional[AssistantMessageTurn] = None
         self._pending_assistant_identity = None
@@ -2073,6 +2135,7 @@ class ChatView(SessionHistoryMixin, QWidget):
         self.tags_bar = TagsBarWidget(center_col, state=ScopedTagsState(shared_tags_state, self))
         self.tags_bar.installEventFilter(self)
         self.tags_bar.tag_state_changed.connect(self._schedule_overlay_update)
+        self.tags_bar.tag_state_changed.connect(self._refresh_tags_button)
         self.tags_bar.hide()
 
         self.input_card = QFrame(center_col)
@@ -2082,7 +2145,7 @@ class ChatView(SessionHistoryMixin, QWidget):
         input_layout.setSpacing(8)
 
         self.input_edit = AutoResizingTextEdit(self.input_card)
-        bind_caption(self.input_edit, tr("chat_placeholder", "Задайте вопрос, отправьте задачу или код..."), setter='setPlaceholderText')
+        bind_caption(self.input_edit, tr("chat_placeholder", "Type a request..."), setter='setPlaceholderText')
         self.input_edit.send_requested.connect(self._send_message)
         self.input_edit.attachment_paste_requested.connect(self._paste_attachments_from_clipboard)
         input_layout.addWidget(self.input_edit)
@@ -2108,12 +2171,7 @@ class ChatView(SessionHistoryMixin, QWidget):
         from ui.widgets.model_selector import ModelSelector
         self.model_selector = ModelSelector(self.input_card, before_change=self._confirm_session_model_change)
         self.model_selector.selection_changed.connect(self._model_profile_selected)
-        self._pipeline_dialogs = {}
         self._pipeline_recovery_id = None
-        self.pipeline_continue_btn = localize(QPushButton('', self.input_card), 'ui.chat_view.continue_pipeline_3dba')
-        self.pipeline_continue_btn.setObjectName("ChatContinueBtn")
-        self.pipeline_continue_btn.clicked.connect(lambda: [d.show() for d in self._pipeline_dialogs.values()])
-        self.pipeline_continue_btn.hide()
         self._pipeline_poll = QTimer(self)
         self._pipeline_poll.setInterval(3000)
         self._pipeline_poll.timeout.connect(self._poll_pipeline_pauses)
@@ -2187,7 +2245,6 @@ class ChatView(SessionHistoryMixin, QWidget):
         bottom_bar.addWidget(self.stop_thinking_btn)
         bottom_bar.addWidget(self.send_btn)
         input_layout.addLayout(bottom_bar)
-        input_layout.addWidget(self.pipeline_continue_btn)
 
         col_layout.addWidget(self.input_card)
 
@@ -2229,6 +2286,35 @@ class ChatView(SessionHistoryMixin, QWidget):
         apply_style(self.error_panel_close, 'QToolButton { color:#d6a82d; background:transparent; border:none; font-size:21px; padding:0px; }QToolButton:hover { color:@text.primary@; background:@control.hover@; border-radius:4px; }')
         self.error_panel_close.clicked.connect(self._clear_error_panel)
         error_layout.addWidget(self.error_panel_close, 0, Qt.AlignVCenter)
+
+        # Пауза пайплайна — такая же оверлейная панель, как ошибка, но со
+        # своими действиями. Никаких отдельных кнопок и всплывающих табличек.
+        self.pipeline_panel = QFrame(center_col)
+        self.pipeline_panel.setObjectName('PipelinePausePanel')
+        apply_style(self.pipeline_panel,
+                    '#PipelinePausePanel {background:@background.panel@; border:1px solid @border.subtle@; border-radius:10px; margin:0px;}')
+        pipeline_layout = QVBoxLayout(self.pipeline_panel)
+        pipeline_layout.setContentsMargins(14, 8, 10, 8)
+        pipeline_layout.setSpacing(6)
+        self.pipeline_panel_label = QLabel('', self.pipeline_panel)
+        self.pipeline_panel_label.setWordWrap(True)
+        self.pipeline_panel_label.setTextFormat(Qt.PlainText)
+        self.pipeline_panel_label.setStyleSheet('background:transparent; border:none; color:@text.primary@; font-size:12px;')
+        pipeline_layout.addWidget(self.pipeline_panel_label)
+        self.pipeline_panel_fields = QWidget(self.pipeline_panel)
+        fields_layout = QVBoxLayout(self.pipeline_panel_fields)
+        fields_layout.setContentsMargins(0, 0, 0, 0)
+        fields_layout.setSpacing(6)
+        pipeline_layout.addWidget(self.pipeline_panel_fields)
+        self.pipeline_panel_actions = QWidget(self.pipeline_panel)
+        QHBoxLayout(self.pipeline_panel_actions).setContentsMargins(0, 0, 0, 0)
+        pipeline_layout.addWidget(self.pipeline_panel_actions)
+        self.pipeline_panel.hide()
+        self._pipeline_pause_state = {}
+        self._pipeline_pause_rendered = None
+        self._pipeline_pause_fields = {}
+        self._pipeline_pause_buttons = []
+
         self.error_panel.hide()
         from ui.views.context_offer import ContextCompressionOffer
         self.context_offer = ContextCompressionOffer(self)
@@ -2269,6 +2355,7 @@ class ChatView(SessionHistoryMixin, QWidget):
         event_bus.session_memory_mode_changed.connect(self._on_session_memory_mode_changed)
         event_bus.session_thoughts_context_changed.connect(self._on_session_thoughts_context_changed)
         event_bus.session_replied_thoughts_context_changed.connect(self._on_session_replied_thoughts_context_changed)
+        event_bus.model_profiles_changed.connect(self._on_model_profiles_changed)
         i18n.language_changed.connect(self._retranslate)
         from ui.session_input import SessionInputState
         self.input_state = SessionInputState(self)
@@ -2315,12 +2402,14 @@ class ChatView(SessionHistoryMixin, QWidget):
         y = max(0, anchor_y - panel_height - 8)
         self.error_panel.setGeometry(x, y, width, panel_height)
         self.error_panel.raise_()
+        self._position_pipeline_panel()
 
-    def _show_error_panel(self, text: str):
+    def _show_error_panel(self, text: str, from_core: bool = False):
         if not hasattr(self, "error_panel"):
             return
-        message = str(text or tr('ui.caption.2d55ddef0ce5')).strip()
-        self._error_text = message
+        raw = str(text or tr('ui.caption.2d55ddef0ce5'))
+        message = raw if from_core else describe_core_error(raw)
+        self._error_text = str(message).strip()
         self.error_panel_label.setTextFormat(Qt.PlainText)
         bind_caption(self.error_panel_label, message)
         self.error_panel.show()
@@ -2385,11 +2474,16 @@ class ChatView(SessionHistoryMixin, QWidget):
 
     def _confirm_session_model_change(self, profile_id):
         if self._model_change_pending:
-            return False
+            # A metadata write is still in flight: never drop the choice.
+            # Queue the latest selection and apply it in done()/failed().
+            self._pending_profile_id = profile_id
+            self._model_profile_previous = self.model_selector.selected
+            return True
         self._model_profile_previous = self.model_selector.selected
         old = self.model_selector.profile_fingerprint(self.model_selector.resolved_profile_id())
         new = self.model_selector.profile_fingerprint(profile_id)
-        if not self.current_session_id or old == new:
+        has_history = bool(self.messages_history)
+        if not self.current_session_id or old == new or not has_history:
             return True
         box = QMessageBox(self)
         set_text(box, 'ui.chat_view.change_session_model_a232', setter='setWindowTitle')
@@ -2403,49 +2497,234 @@ class ChatView(SessionHistoryMixin, QWidget):
         return box.clickedButton() is switch
 
     def _model_profile_selected(self, profile_id):
-        if self.current_session_id:
-            session, branch = self.current_session_id, self.current_branch
-            previous = self._model_profile_previous
-            self._model_change_pending = True
-            self.model_selector.setEnabled(False)
+        if self._model_change_pending:
+            # The write for the previous selection is still in flight; keep
+            # the latest choice queued instead of dropping it silently.
+            self._pending_profile_id = profile_id
+            return
+        if not self.current_session_id:
+            return
+        session, branch = self.current_session_id, self.current_branch
+        previous = self._model_profile_previous
+        self._model_change_generation += 1
+        generation = self._model_change_generation
+        self._model_change_pending = True
+        self.model_selector.setEnabled(False)
+        QTimer.singleShot(5000, lambda: self._clear_stale_model_change_pending(generation))
 
-            def done(result):
-                self._model_change_pending = False
-                self.model_selector.setEnabled(not self._session_loading)
-                if (session, branch) == (self.current_session_id, self.current_branch):
-                    self._session_metadata = dict(getattr(self, '_session_metadata', {}), model_profile_id=profile_id)
-                event_bus.session_model_changed.emit(session)
+        def done(result):
+            if generation != self._model_change_generation:
+                # A newer change started while this write was in flight; its
+                # own completion will refresh the UI and drain the queue.
+                return
+            self._model_change_pending = False
+            self.model_selector.setEnabled(not self._session_loading)
+            if (session, branch) == (self.current_session_id, self.current_branch):
+                self._session_metadata = dict(getattr(self, '_session_metadata', {}), model_profile_id=profile_id)
+            event_bus.session_model_changed.emit(session)
+            self._flush_pending_profile_change()
 
-            def failed(error):
-                self._model_change_pending = False
-                self.model_selector.setEnabled(not self._session_loading)
-                if (session, branch) == (self.current_session_id, self.current_branch):
-                    self.model_selector.set_profile(previous)
-                self._show_error_panel(str(error))
+        def failed(error):
+            if generation != self._model_change_generation:
+                return
+            self._model_change_pending = False
+            self.model_selector.setEnabled(not self._session_loading)
+            if (session, branch) == (self.current_session_id, self.current_branch):
+                self.model_selector.set_profile(previous)
+            self._show_error_panel(str(error))
+            self._flush_pending_profile_change()
 
-            self.session_write_runner.submit(lambda: self.session_manager.update_metadata(
-                session, {"model_profile_id": profile_id}, branch=branch),
-                on_success=done, on_error=failed)
+        self.session_write_runner.submit(lambda: self.session_manager.update_metadata(
+            session, {"model_profile_id": profile_id}, branch=branch),
+            on_success=done, on_error=failed)
+
+    def _clear_stale_model_change_pending(self, generation):
+        # Safety net: a write that never reports back must not leave the
+        # selection UI frozen for the rest of the session.
+        if generation != self._model_change_generation:
+            return
+        if self._model_change_pending:
+            self._model_change_pending = False
+            self.model_selector.setEnabled(not self._session_loading)
+
+    def _flush_pending_profile_change(self):
+        pending = self._pending_profile_id
+        self._pending_profile_id = ''
+        if not pending:
+            return
+        if pending != self.model_selector.resolved_profile_id():
+            self.model_selector.set_profile(pending)
+        self._model_profile_selected(pending)
 
     def _pipeline_selected(self, pipeline_id):
         if hasattr(self, 'input_state'):
             self.input_state.changed()
 
+    PAUSE_ACTION_KEYS = {
+        'continue': 'ui.chat_resume.continue_a42a',
+        'repeat': 'common.retry',
+        'skip_node': 'ui.caption.c2b189dcb1e9',
+        'retry_script': 'ui.caption.dc6f163a503a',
+        'finish_graph': 'ui.caption.90cfd8be9140',
+        'shutdown_generation': 'ui.caption.490edf98089b',
+    }
+
     def _show_pipeline_pause(self, payload):
-        from ui.widgets.pipeline_selector import PipelinePauseDialog
-        request_id = payload['request_id']
-        existing = self._pipeline_dialogs.get(request_id)
-        if existing is not None:
-            self.pipeline_continue_btn.show()
+        """Единственная точка показа паузы: состояние + одна панель."""
+        if not isinstance(payload, dict) or not payload.get('request_id'):
             return
-        dialog = PipelinePauseDialog(payload, self)
-        self._pipeline_dialogs[request_id] = dialog
-        self.pipeline_continue_btn.show()
-        def continued():
-            self._pipeline_dialogs.pop(request_id, None)
+        session_id = str(payload.get('session_id') or '')
+        if session_id and self.current_session_id and session_id != self.current_session_id:
+            return
+        branch = str(payload.get('branch') or 'main')
+        if branch != (self.current_branch or 'main'):
+            return
+        self._pipeline_pause_state[payload['request_id']] = dict(payload)
+        self._render_pipeline_pause()
+
+    def _clear_pipeline_pause(self, request_id=None):
+        if request_id is None:
+            self._pipeline_pause_state.clear()
+        else:
+            self._pipeline_pause_state.pop(request_id, None)
+        self._pipeline_pause_rendered = None
+        self._render_pipeline_pause()
+
+    def _pipeline_pause_signature(self):
+        """Всё, что влияет на вид панели, кроме введённых пользователем значений."""
+        payload = next(iter(self._pipeline_pause_state.values()), None)
+        if payload is None:
+            return None
+        return (str(payload.get('request_id') or ''),
+                str(payload.get('message') or ''),
+                tuple((str(item.get('name') or ''), str(item.get('type') or ''),
+                       str(item.get('description') or ''))
+                      for item in (payload.get('fields') or [])),
+                tuple(payload.get('actions') or []))
+
+    def _render_pipeline_pause(self):
+        if not hasattr(self, 'pipeline_panel'):
+            return
+        signature = self._pipeline_pause_signature()
+        if signature is not None and signature == self._pipeline_pause_rendered:
+            return
+        self._pipeline_pause_rendered = signature
+        for button in self._pipeline_pause_buttons:
+            button.deleteLater()
+        self._pipeline_pause_buttons = []
+        self._pipeline_pause_fields = {}
+        fields_layout = self.pipeline_panel_fields.layout()
+        while fields_layout.count():
+            item = fields_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        payload = next(iter(self._pipeline_pause_state.values()), None)
+        if payload is None:
+            self.pipeline_panel.hide()
+            self._schedule_overlay_update()
+            return
+        bind_caption(self.pipeline_panel_label, payload.get('message') or tr('ui.caption.5c2781601751'))
+        for item in payload.get('fields') or []:
+            block = QWidget(self.pipeline_panel_fields)
+            block_layout = QVBoxLayout(block)
+            block_layout.setContentsMargins(0, 0, 0, 0)
+            block_layout.setSpacing(2)
+            description = str(item.get('description') or '').strip()
+            if description:
+                hint = QLabel(description, block)
+                hint.setWordWrap(True)
+                hint.setTextFormat(Qt.PlainText)
+                hint.setStyleSheet('background:transparent; border:none; color:@text.secondary@; font-size:11px;')
+                block_layout.addWidget(hint)
+            row = QWidget(block)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(6)
+            label = QLabel(str(item.get('name') or ''))
+            label.setTextFormat(Qt.PlainText)
+            row_layout.addWidget(label)
+            edit = QLineEdit(row)
+            bind_caption(edit, str(item.get('type') or ''), setter='setPlaceholderText')
+            if description:
+                bind_caption(edit, description, setter='setToolTip')
+            edit.setMinimumWidth(160)
+            row_layout.addWidget(edit, 1)
+            block_layout.addWidget(row)
+            fields_layout.addWidget(block)
+            self._pipeline_pause_fields[str(item.get('name') or '')] = (edit, str(item.get('type') or 'string'))
+        for action in payload.get('actions') or ['continue']:
+            button = QPushButton('', self.pipeline_panel_actions)
+            button.setObjectName('ChatInputAuxBtn')
+            if action == 'continue':
+                set_icon(button, 'check', size=16)
+                set_text(button, 'ui.chat_resume.continue_a42a', setter='setToolTip')
+                button.setFixedSize(28, 28)
+            else:
+                bind_caption(button, tr(self.PAUSE_ACTION_KEYS.get(action, action)))
+            button.clicked.connect(lambda _checked=False, a=action, p=payload:
+                                   self._answer_pipeline_pause(p, a))
+            self.pipeline_panel_actions.layout().addWidget(button)
+            self._pipeline_pause_buttons.append(button)
+        self.pipeline_panel.show()
+        self._position_pipeline_panel()
+        self._schedule_overlay_update()
+
+    def _answer_pipeline_pause(self, payload, action):
+        from ui.core_bridge.transport import core_http_client
+        from core.security import auth_headers, load_or_create_core_token
+        import httpx
+        values = {}
+        try:
+            for name, (edit, kind) in self._pipeline_pause_fields.items():
+                text = edit.text().strip()
+                if not text:
+                    continue
+                if kind == 'array':
+                    import json as _json
+                    values[name] = _json.loads(text)
+                else:
+                    from modules.pipelines.runtime import typed
+                    values[name] = typed(text, kind)
+        except Exception as error:
+            self._show_error_panel(str(error))
+            return
+        request_id = payload.get('request_id')
+        for button in self._pipeline_pause_buttons:
+            button.setEnabled(False)
+        def request():
+            with core_http_client(core_process.base_url, timeout=10) as client:
+                response = client.post(
+                    core_process.base_url + f'/v1/pipelines/requests/{request_id}/resume',
+                    json={'action': action, 'values': values},
+                    headers=auth_headers(load_or_create_core_token()))
+                response.raise_for_status()
+                return response.json()
+        def done(_result):
             self._pipeline_recovery_id = payload.get('run_id')
-        dialog.accepted.connect(continued)
-        dialog.show()
+            self._clear_pipeline_pause(request_id)
+        def failed(error):
+            for button in self._pipeline_pause_buttons:
+                button.setEnabled(True)
+            self._show_error_panel(describe_core_error(error))
+        self.task_status_runner.submit(request, done, failed)
+
+    def _position_pipeline_panel(self):
+        if not hasattr(self, 'pipeline_panel') or not self.pipeline_panel.isVisible():
+            return
+        anchor = self._composer_rect()
+        width = max(1, anchor.width())
+        anchor_y = anchor.y()
+        if hasattr(self, 'chat_references') and self.chat_references.reply_bar.isVisible():
+            anchor_y = self.chat_references.reply_overlay_top()
+        if hasattr(self, 'attachments_panel') and self.attachments_panel.isVisible():
+            anchor_y = self.attachments_panel.y()
+        if hasattr(self, 'error_panel') and self.error_panel.isVisible():
+            anchor_y = self.error_panel.y()
+        self.pipeline_panel.setFixedWidth(width)
+        height = max(56, self.pipeline_panel.sizeHint().height())
+        self.pipeline_panel.setGeometry(anchor.x(), max(0, anchor_y - height - 8), width, height)
+        self.pipeline_panel.raise_()
 
     def _poll_pipeline_pauses(self):
         if not self.current_session_id or not core_process.is_running():
@@ -2453,34 +2732,38 @@ class ChatView(SessionHistoryMixin, QWidget):
         import httpx
         from core.security import auth_headers, load_or_create_core_token
         session = self.current_session_id
+        branch = self.current_branch
         def fetch():
             with httpx.Client(timeout=3) as client:
-                r = client.get(core_process.base_url + '/v1/pipelines/pending', params={'session_id': session},
-                    headers=auth_headers(load_or_create_core_token()))
+                r = client.get(core_process.base_url + '/v1/pipelines/pending',
+                               params={'session_id': session},
+                               headers=auth_headers(load_or_create_core_token()))
                 r.raise_for_status(); return r.json()
         def loaded(result):
-            if self.current_session_id != session:
+            if self.current_session_id != session or self.current_branch != branch:
                 return
-            requests = [r for r in result.get('requests', []) if r.get('branch', 'main') == self.current_branch]
-            self.pipeline_continue_btn.setVisible(bool(requests))
-            for request in requests:
-                self._show_pipeline_pause(request)
-            active = {r['request_id'] for r in requests}
-            for rid in list(self._pipeline_dialogs):
-                if rid not in active:
-                    panel = self._pipeline_dialogs.pop(rid)
-                    panel.close()
-                    panel.deleteLater()
+            requests = [r for r in result.get('requests', [])
+                        if (r.get('branch') or 'main') == branch]
+            self._pipeline_pause_state = {r['request_id']: r for r in requests if r.get('request_id')}
+            self._render_pipeline_pause()
             if self._pipeline_recovery_id and self._pipeline_recovery_id not in result.get('active_runs', []):
                 self._pipeline_recovery_id = None
                 if not self.current_worker or not self.current_worker.isRunning():
-                    self.load_session(session, self.current_branch)
+                    self.load_session(session, branch)
         self.task_status_runner.submit(fetch, loaded)
+
+    def _refresh_tags_button(self, *_):
+        # The tag button stays highlighted while the panel is open OR any tag is
+        # active (the panel auto-hides after a request but the tags remain).
+        if not hasattr(self, 'tags_btn') or not isValid(self.tags_btn):
+            return
+        active = bool(self.tags_bar.get_active_tags()) if hasattr(self, 'tags_bar') else False
+        self.tags_btn.set_active(self.tags_bar.isVisible() or active)
 
     def _toggle_tags_panel(self):
         will_show = not self.tags_bar.isVisible()
         self.tags_bar.setVisible(will_show)
-        self.tags_btn.set_active(will_show)
+        self._refresh_tags_button()
         self.input_state.changed()
         if will_show:
             self._position_tags_bar()
@@ -2508,7 +2791,7 @@ class ChatView(SessionHistoryMixin, QWidget):
             self._schedule_overlay_update()
         if watched is getattr(self, 'tags_bar', None) and hasattr(self, 'tags_btn'):
             if event.type() in (QEvent.Show, QEvent.Hide) and isValid(self.tags_btn):
-                self.tags_btn.set_active(event.type() == QEvent.Show)
+                self._refresh_tags_button()
         if watched in (getattr(self, "input_card", None), getattr(self, "center_col", None)):
             if event.type() in (QEvent.Resize, QEvent.Move):
                 self._schedule_overlay_update()
@@ -2527,6 +2810,7 @@ class ChatView(SessionHistoryMixin, QWidget):
             self.welcome_area.setVisible(welcome)
         self._position_attachments_panel()
         self._position_error_panel()
+        self._position_pipeline_panel()
         self._position_tags_bar()
         if hasattr(self, "context_offer"):
             self.context_offer.position()
@@ -2682,6 +2966,7 @@ class ChatView(SessionHistoryMixin, QWidget):
             self._auto_scroll_to_bottom = bar.value() == bar.maximum()
 
     def reset_to_new_chat(self, folder_id=None):
+        self._branch_revision = None
         self.input_state.stash()
         self._history_scroll_timer.stop()
         self._history_positioning = False
@@ -2705,6 +2990,11 @@ class ChatView(SessionHistoryMixin, QWidget):
         if hasattr(self, 'message_selection'):
             self.message_selection.cancel(force=True)
         self._clear_error_panel()
+        if hasattr(self, '_pipeline_pause_state'):
+            self._pipeline_pause_state.clear()
+        if hasattr(self, 'pipeline_panel'):
+            self.pipeline_panel.hide()
+        self._pipeline_recovery_id = None
         self._pending_new_session_folder_id = str(folder_id) if folder_id else None
         self._delete_temporary_attachment_sources(self._pending_attachments)
         self._pending_attachments.clear()
@@ -2717,8 +3007,6 @@ class ChatView(SessionHistoryMixin, QWidget):
         app_state.select_session(None, "main")
         self.current_session_id = None
         self.model_selector.set_profile('')
-        for dialog in self._pipeline_dialogs.values():
-            dialog.hide()
         self.current_branch = "main"
         self.input_state.reset()
         self.reasoning_selector.restore('')
@@ -2761,6 +3049,19 @@ class ChatView(SessionHistoryMixin, QWidget):
                         and getattr(turn, '_steering_run_id', None) == run_id):
                     index = candidate
                     break
+        # Инвариант: карточка ответа не может оказаться выше последнего запроса.
+        last_user = -1
+        for i in range(self.turns_layout.count()):
+            w = self.turns_layout.itemAt(i).widget()
+            if isinstance(w, UserMessageTurn) and not getattr(w, '_steering_message', None):
+                last_user = i
+        if index > self.turns_layout.count() - 1:
+            index = self.turns_layout.count() - 1
+        if index <= last_user:
+            index = last_user + 1
+        from core.logger import core_logger
+        core_logger.event('chat', 'TURN_INSERT',
+            f'idx={index} count={self.turns_layout.count()} last_user={last_user} gen={self._generation_insert_index}')
         if self._generation_insert_index is not None:
             self._generation_insert_index += 1
         return index
@@ -2775,7 +3076,7 @@ class ChatView(SessionHistoryMixin, QWidget):
         inherit_resume_identity(self, turn)
         turn.delete_requested.connect(self._on_turn_delete_requested)
         turn.create_branch_requested.connect(self._on_create_branch_from_turn)
-        turn.content_edited.connect(self._sync_session_to_disk)
+        turn.content_edited.connect(lambda: self._sync_session_to_disk(allow_truncate=True))
         index = self._next_generated_turn_index(insert_index)
         self.turns_layout.insertWidget(index, turn)
         self.turns_layout.activate()
@@ -2798,7 +3099,7 @@ class ChatView(SessionHistoryMixin, QWidget):
         turn.stamp_current_time()
         turn.delete_requested.connect(self._on_turn_delete_requested)
         turn.create_branch_requested.connect(self._on_create_branch_from_turn)
-        turn.content_edited.connect(self._sync_session_to_disk)
+        turn.content_edited.connect(lambda: self._sync_session_to_disk(allow_truncate=True))
         index = self._next_generated_turn_index(insert_index)
         self.turns_layout.insertWidget(index, turn)
         self.turns_layout.activate()
@@ -2829,109 +3130,109 @@ class ChatView(SessionHistoryMixin, QWidget):
         if payload.get('chat_id'):turn.chat_meta['chat_id'] = payload['chat_id']
 
     def _render_saved_run_segments(self, segments: List[Dict[str, Any]]) -> bool:
-        current_thought: Optional[ThoughtMessageTurn] = None
-        current_phase_seconds = 0.0
-        rendered = False
-
-        def ensure_thought() -> ThoughtMessageTurn:
-            nonlocal current_thought
-            if current_thought is None:
-                current_thought = self._create_thought_turn(defer_body=True)
-            return current_thought
-
-        def finish_thought() -> None:
-            nonlocal current_thought, current_phase_seconds, rendered
-            if current_thought is None:
-                return
-            try:
-                current_thought.auto_collapse(
-                    elapsed_seconds=current_phase_seconds if current_phase_seconds > 0 else 0.0
-                )
-                if getattr(current_thought, '_phase_timing_unknown', False):
-                    if current_thought.transcript_segments:
-                        current_thought.transcript_segments[0]['phase_timing_unknown'] = True
-                    suffix = tr('ui.caption.939e30e5e5d3', v0=current_thought.tools_count) if current_thought.tools_count else ''
-                    bind_caption(current_thought.meta_badge, tr('ui.caption.0b04c334c7ca') + suffix)
-            except RuntimeError:
-                pass
-            rendered = True
-            current_thought = None
+        with self._remote_render():
+            current_thought: Optional[ThoughtMessageTurn] = None
             current_phase_seconds = 0.0
+            rendered = False
 
-        for raw_segment in segments or []:
-            if not isinstance(raw_segment, dict):
-                continue
-            segment = dict(raw_segment)
-            kind = str(segment.get("type") or "")
-            try:
-                current_phase_seconds += max(0.0, float(segment.get("phase_seconds") or 0.0))
-            except (TypeError, ValueError):
-                pass
+            def ensure_thought() -> ThoughtMessageTurn:
+                nonlocal current_thought
+                if current_thought is None:
+                    current_thought = self._create_thought_turn(defer_body=True)
+                return current_thought
 
-            if kind == 'user_update':
-                finish_thought()
-                from ui.views.chat_steering import render_update
-                render_update(self, segment, segment.get('run_id', ''))
+            def finish_thought() -> None:
+                nonlocal current_thought, current_phase_seconds, rendered
+                if current_thought is None:
+                    return
+                try:
+                    current_thought.auto_collapse(
+                        elapsed_seconds=current_phase_seconds if current_phase_seconds > 0 else 0.0
+                    )
+                    if getattr(current_thought, '_phase_timing_unknown', False):
+                        if current_thought.transcript_segments:
+                            current_thought.transcript_segments[0]['phase_timing_unknown'] = True
+                        suffix = tr('ui.caption.939e30e5e5d3', v0=current_thought.tools_count) if current_thought.tools_count else ''
+                        bind_caption(current_thought.meta_badge, tr('ui.caption.0b04c334c7ca') + suffix)
+                except RuntimeError:
+                    pass
                 rendered = True
-                continue
+                current_thought = None
+                current_phase_seconds = 0.0
 
-            if segment.get('phase_timing_unknown') and kind in {'reasoning', 'tool'}:
-                ensure_thought()._phase_timing_unknown = True
+            for raw_segment in segments or []:
+                if not isinstance(raw_segment, dict):
+                    continue
+                segment = dict(raw_segment)
+                kind = str(segment.get("type") or "")
+                try:
+                    current_phase_seconds += max(0.0, float(segment.get("phase_seconds") or 0.0))
+                except (TypeError, ValueError):
+                    pass
 
-            if kind == "reasoning":
-                text = str(segment.get("text") or "")
-                if text:
+                if kind == 'user_update':
+                    finish_thought()
+                    from ui.views.chat_steering import render_update
+                    render_update(self, segment, segment.get('run_id', ''))
+                    rendered = True
+                    continue
+
+                if segment.get('phase_timing_unknown') and kind in {'reasoning', 'tool'}:
+                    ensure_thought()._phase_timing_unknown = True
+
+                if kind == "reasoning":
+                    text = str(segment.get("text") or "")
+                    if text:
+                        thought = ensure_thought()
+                        from ui.views.chat_references import restore_turn
+                        restore_turn(thought, segment)
+                        thought.append_thought(text)
+                        thought.transcript_segments[-1]['ui_sources'] = segment.get('ui_sources') or []
+                        thought._refresh_sources()
+                    continue
+
+                if kind == "tool":
                     thought = ensure_thought()
                     from ui.views.chat_references import restore_turn
                     restore_turn(thought, segment)
-                    thought.append_thought(text)
-                    thought.transcript_segments[-1]['ui_sources'] = segment.get('ui_sources') or []
-                    thought._refresh_sources()
-                continue
-
-            if kind == "tool":
-                thought = ensure_thought()
-                from ui.views.chat_references import restore_turn
-                restore_turn(thought, segment)
-                tool_id = str(segment.get("id") or "")
-                tool_name = str(segment.get("name") or "tool")
-                args = segment.get("args") if isinstance(segment.get("args"), dict) else {}
-                thought.add_tool_start(tool_name, args, tool_id)
-                output = str(segment.get("output") or "")
-                if output:
-                    thought.add_tool_result(tool_id, tool_name, output, segment.get('status', 'completed'))
-                thought.add_tool_sources(tool_id, segment.get('ui_sources') or [])
-                continue
-
-            if kind == 'pipeline_notification':
-                render_notification(self, segment)
-                rendered = True
-                continue
-
-            if kind == 'subagents':
-                finish_thought()
-                turn = self._create_subagent_turn(segment.get('results') or [])
-                from ui.views.chat_references import restore_turn
-                restore_turn(turn, segment)
-                rendered = True
-                continue
-
-            if kind in {"assistant_interim", "assistant_final"}:
-                text = str(segment.get("text") or "")
-                if not text.strip():
+                    tool_id = str(segment.get("id") or "")
+                    tool_name = str(segment.get("name") or "tool")
+                    args = segment.get("args") if isinstance(segment.get("args"), dict) else {}
+                    thought.add_tool_start(tool_name, args, tool_id)
+                    output = str(segment.get("output") or "")
+                    if output:
+                        thought.add_tool_result(tool_id, tool_name, output, segment.get('status', 'completed'))
+                    thought.add_tool_sources(tool_id, segment.get('ui_sources') or [])
                     continue
-                finish_thought()
-                turn = self._create_assistant_turn(
-                    segment_kind="interim" if kind == "assistant_interim" else "final"
-                )
-                turn.append_content(text)
-                from ui.views.chat_references import restore_turn
-                restore_turn(turn, segment)
-                rendered = True
 
-        finish_thought()
-        return rendered
+                if kind == 'pipeline_notification':
+                    render_notification(self, segment)
+                    rendered = True
+                    continue
 
+                if kind == 'subagents':
+                    finish_thought()
+                    turn = self._create_subagent_turn(segment.get('results') or [])
+                    from ui.views.chat_references import restore_turn
+                    restore_turn(turn, segment)
+                    rendered = True
+                    continue
+
+                if kind in {"assistant_interim", "assistant_final"}:
+                    text = str(segment.get("text") or "")
+                    if not text.strip():
+                        continue
+                    finish_thought()
+                    turn = self._create_assistant_turn(
+                        segment_kind="interim" if kind == "assistant_interim" else "final"
+                    )
+                    turn.append_content(text)
+                    from ui.views.chat_references import restore_turn
+                    restore_turn(turn, segment)
+                    rendered = True
+
+            finish_thought()
+            return rendered
     def _set_session_loading(self, loading):
         self._session_loading = loading
         # Keep partially restored history inaccessible without cascading
@@ -2947,13 +3248,25 @@ class ChatView(SessionHistoryMixin, QWidget):
         self._set_attachment_preparing(self._preparing_attachments)
 
     def _begin_session_load(self, session_id, branch):
-        self.reset_to_new_chat()
+        if hasattr(self, '_pipeline_pause_state'):
+            self._pipeline_pause_state.clear()
+        if hasattr(self, 'pipeline_panel'):
+            self.pipeline_panel.hide()
+        self._pipeline_recovery_id = None
+        # Ключ считаем ДО сброса: reset_to_new_chat обнуляет current_session_id,
+        # и раньше здесь оказывался ключ уже новой сессии.
+        old_key = self._current_run_key()
+        worker = self._active_runs.pop(old_key, None) if old_key else None
+        self.reset_to_new_chat()          # здесь _stash_session перезапишет кэш
+        if old_key and old_key in self._session_cache:
+            # Снимок делался во время генерации: он устарел по определению.
+            self._session_cache[old_key]['stale'] = True
+        if worker is not None and worker.isRunning():
+            worker.detach()               # запуск в ядре продолжается
+        if old_key:
+            self._detached_runs.discard(old_key)
         self.current_session_id = session_id
         self.current_branch = branch or "main"
-        # Detach any target run before the event loop starts delivering chunks.
-        run_key = self._current_run_key()
-        if run_key in self._active_runs:
-            self._detached_runs.add(run_key)
         self._set_session_loading(True)
         app_state.select_session(session_id, self.current_branch)
         self._auto_scroll_to_bottom = True
@@ -3035,17 +3348,18 @@ class ChatView(SessionHistoryMixin, QWidget):
             return
         deadline = time.perf_counter() + 0.010
         try:
-            while True:
-                try:
-                    message = next(self._session_render_messages)
-                except StopIteration:
-                    self._session_render_messages = None
-                    self._finish_loaded_session()
-                    return
-                self._render_saved_message(message)
-                if time.perf_counter() >= deadline:
-                    self._session_render_timer.start()
-                    return
+            with self._remote_render():
+                while True:
+                    try:
+                        message = next(self._session_render_messages)
+                    except StopIteration:
+                        self._session_render_messages = None
+                        self._finish_loaded_session()
+                        return
+                    self._render_saved_message(message)
+                    if time.perf_counter() >= deadline:
+                        self._session_render_timer.start()
+                        return
         except Exception as error:
             self._session_load_failed(error)
 
@@ -3055,29 +3369,40 @@ class ChatView(SessionHistoryMixin, QWidget):
         Interactive session selection uses open_session instead. Keeping this
         contract avoids starting an editor/board/task request with partial history.
         """
-        retained_before = self._history_before if (session_id, branch) == (self.current_session_id, self.current_branch) else None
-        self._begin_session_load(session_id, branch)
-        self._drop_cached_session((session_id, branch))
-        try:
-            payload = self._fetch_session_for_ui(session_id, branch, retained_before)
-            if isinstance(payload, dict):
-                raw_messages, metadata, active_b = payload['messages'], payload['metadata'], payload['branch']
-                self._history_before = payload.get('page', {}).get('before', 0)
-                self.timeline_rail.set_history_markers(payload.get('timeline', []))
-                self._history_anchor = raw_messages[0].additional_kwargs.get('chat_id') if raw_messages else None
-            else:
-                raw_messages, metadata, active_b = payload
-            self._apply_session_metadata(session_id, metadata, active_b)
-            for message in raw_messages:
-                self._render_saved_message(message)
-            self._finish_loaded_session()
-        except Exception as error:
-            self._session_load_failed(error)
-
+        with self._remote_render():
+            retained_before = self._history_before if (session_id, branch) == (self.current_session_id, self.current_branch) else None
+            self._begin_session_load(session_id, branch)
+            self._drop_cached_session((session_id, branch))
+            try:
+                payload = self._fetch_session_for_ui(session_id, branch, retained_before)
+                if isinstance(payload, dict):
+                    raw_messages, metadata, active_b = payload['messages'], payload['metadata'], payload['branch']
+                    self._history_before = payload.get('page', {}).get('before', 0)
+                    self.timeline_rail.set_history_markers(payload.get('timeline', []))
+                    self._history_anchor = raw_messages[0].additional_kwargs.get('chat_id') if raw_messages else None
+                else:
+                    raw_messages, metadata, active_b = payload
+                self._apply_session_metadata(session_id, metadata, active_b)
+                for message in raw_messages:
+                    self._render_saved_message(message)
+                self._finish_loaded_session()
+            except Exception as error:
+                self._session_load_failed(error)
     def _apply_session_metadata(self, session_id, metadata, active_b):
         self._session_metadata = dict(metadata)
         self.current_branch = active_b
+        self._profile_fallback_notified_keys = set()
+        self._pending_profile_notice = None
         self.model_selector.set_profile(metadata.get("model_profile_id", ""))
+        stored = str(metadata.get("model_profile_id") or "")
+        if stored and stored != self.model_selector.resolved_profile_id():
+            # Stored profile was removed: fall back to the default and rewrite the branch metadata.
+            fallback_id = self.model_selector.resolved_profile_id()
+            self._session_metadata['model_profile_id'] = fallback_id
+            self._pending_profile_notice = (stored, fallback_id)
+            self.session_write_runner.submit(lambda: self.session_manager.update_metadata(
+                session_id, {"model_profile_id": fallback_id},
+                branch=active_b))
         self.reasoning_selector.restore(metadata.get("reasoning_effort", ""))
         effective = metadata.get('effective_project_settings') or {}
         if effective.get('project_id'):
@@ -3097,149 +3422,175 @@ class ChatView(SessionHistoryMixin, QWidget):
 
         self.input_state.restore(session_id, active_b, metadata)
         self._schedule_overlay_update()
+        self._refresh_tags_button()
+
+    def _on_model_profiles_changed(self):
+        # The stored profile may have been removed or the default changed.
+        # Fall back to the live default without asking the user again.
+        metadata = getattr(self, '_session_metadata', None) or {}
+        stored = str(metadata.get('model_profile_id') or '')
+        if not stored:
+            return
+        from core.model_connections import profile_exists
+        if profile_exists(stored):
+            return
+        new_id = self.model_selector.resolved_profile_id()
+        self._session_metadata = dict(metadata, model_profile_id=new_id)
+        if self.current_session_id and self.current_branch:
+            self.session_write_runner.submit(lambda: self.session_manager.update_metadata(
+                self.current_session_id, {"model_profile_id": new_id}, branch=self.current_branch))
+        self._notify_profile_fallback(stored, new_id)
 
     def _render_saved_message(self, msg):
-        insertion_index = self._generation_insert_index
-        rendering_worker = self.current_worker
-        resume_target = getattr(self, '_resume_target', None)
-        # Saved cards must never inherit ownership or grouping from the live
-        # generation. Otherwise folding that run can delete old assistant cards.
-        self._generation_insert_index = None
-        self.current_worker = None
-        self._resume_target = None
-        first_card = self.turns_layout.count() - 1
-        try:
-            role = "user" if msg.type == "human" else "assistant"
-            content = msg.content or ""
-            history_item = {"role": role, "content": content}
-            if getattr(msg, "additional_kwargs", None):
-                history_item["additional_kwargs"] = dict(msg.additional_kwargs)
-            self.messages_history.append(history_item)
+        with self._remote_render():
+            insertion_index = self._generation_insert_index
+            rendering_worker = self.current_worker
+            resume_target = getattr(self, '_resume_target', None)
+            # Saved cards must never inherit ownership or grouping from the live
+            # generation. Otherwise folding that run can delete old assistant cards.
+            self._generation_insert_index = None
+            self.current_worker = None
+            self._resume_target = None
+            first_card = self.turns_layout.count() - 1
+            try:
+                role = "user" if msg.type == "human" else "assistant"
+                content = msg.content or ""
+                history_item = {"role": role, "content": content}
+                if getattr(msg, "additional_kwargs", None):
+                    history_item["additional_kwargs"] = dict(msg.additional_kwargs)
+                self.messages_history.append(history_item)
 
-            if role == "user":
-                # Извлекаем теги из additional_kwargs (или из старого формата <!--tags:...--> для совместимости)
-                user_kwargs = dict(getattr(msg, "additional_kwargs", {}) or {})
-                extracted_tags = user_kwargs.get("tags", [])
-                extracted_canvas_context = dict(user_kwargs.get("canvas_context") or {})
-                saved_canvas_user_text = user_kwargs.get("canvas_user_text")
-                extracted_file_context = dict(user_kwargs.get("file_context") or {})
-                saved_file_user_text = user_kwargs.get("file_user_text")
-                if extracted_canvas_context and saved_canvas_user_text is not None:
-                    clean_text = str(saved_canvas_user_text or "")
-                elif extracted_file_context and saved_file_user_text is not None:
-                    clean_text = str(saved_file_user_text or "")
+                if role == "user":
+                    # Извлекаем теги из additional_kwargs (или из старого формата <!--tags:...--> для совместимости)
+                    user_kwargs = dict(getattr(msg, "additional_kwargs", {}) or {})
+                    extracted_tags = user_kwargs.get("tags", [])
+                    extracted_canvas_context = dict(user_kwargs.get("canvas_context") or {})
+                    saved_canvas_user_text = user_kwargs.get("canvas_user_text")
+                    extracted_file_context = dict(user_kwargs.get("file_context") or {})
+                    saved_file_user_text = user_kwargs.get("file_user_text")
+                    if extracted_canvas_context and saved_canvas_user_text is not None:
+                        clean_text = str(saved_canvas_user_text or "")
+                    elif extracted_file_context and saved_file_user_text is not None:
+                        clean_text = str(saved_file_user_text or "")
+                    else:
+                        clean_text = content
+                    tag_match = None
+
+                    if not extracted_tags and not extracted_canvas_context and not extracted_file_context:
+                        tag_match = re.search(r"<!--tags:(.*?)-->", content)
+                        if tag_match:
+                            extracted_tags = [t.strip() for t in tag_match.group(1).split("|") if t.strip()]
+                            clean_text = content[:tag_match.start()].rstrip()
+
+                    if not extracted_tags and not extracted_canvas_context and not extracted_file_context:
+                        instruction_match = re.search(r"(?:^|\n)Instructions for this request only:\s*(.+?)\s*$", content)
+                        if instruction_match:
+                            extracted_tags = [t.strip() for t in instruction_match.group(1).split(",") if t.strip()]
+                            clean_text = content[:instruction_match.start()].rstrip()
+
+                    # Инструкция тегов хранится в самом сообщении для стабильности истории/кэша,
+                    # но в карточке пользователя показывается только исходный вопрос.
+                    if extracted_tags and not tag_match and not extracted_canvas_context and not extracted_file_context:
+                        clean_text = self._strip_tag_instruction_for_display(clean_text, extracted_tags)
+
+                    extracted_attachments = list(user_kwargs.get("attachments") or [])
+                    turn = UserMessageTurn(
+                        text=clean_text,
+                        display_text=user_kwargs.get("task_status_display") if user_kwargs.get("task_status_check") else None,
+                        tags=extracted_tags,
+                        attachments=extracted_attachments,
+                        canvas_context=extracted_canvas_context,
+                        file_context=extracted_file_context,
+                        attachment_resolver=self._resolve_attachment_for_ui,
+                        parent=self.turns_container,
+                    )
+                    turn.delete_requested.connect(self._on_turn_delete_requested)
+                    turn.retry_requested.connect(self._on_turn_retry_requested)
+                    turn.create_branch_requested.connect(self._on_create_branch_from_turn)
+                    turn.content_edited.connect(lambda: self._sync_session_to_disk(allow_truncate=True))
+                    self.turns_layout.insertWidget(self.turns_layout.count() - 1, turn)
+                    self.user_turn_widgets.append(turn)
+                    from ui.views.chat_references import restore_turn
+                    restore_turn(turn, user_kwargs)
                 else:
-                    clean_text = content
-                tag_match = None
+                    think_match = re.search(r"<think>([\s\S]*?)</think>", content)
+                    clean_answer = content
+                    assistant_kwargs = dict(getattr(msg, "additional_kwargs", {}) or {})
+                    from core.chat_runs import repair_steered_projection
+                    assistant_kwargs = repair_steered_projection(assistant_kwargs, content)
+                    saved_run_segments = assistant_kwargs.get("run_segments")
+                    if isinstance(saved_run_segments, list) and self._render_saved_run_segments(saved_run_segments):
+                        from ui.views.chat_resume import restore_controls
+                        restore_controls(self, assistant_kwargs, first_card)
+                        return
 
-                if not extracted_tags and not extracted_canvas_context and not extracted_file_context:
-                    tag_match = re.search(r"<!--tags:(.*?)-->", content)
-                    if tag_match:
-                        extracted_tags = [t.strip() for t in tag_match.group(1).split("|") if t.strip()]
-                        clean_text = content[:tag_match.start()].rstrip()
+                    saved_thinking_seconds = assistant_kwargs.get("thinking_seconds")
+                    saved_thinking_had_activity = bool(assistant_kwargs.get("thinking_had_activity", False))
+                    try:
+                        saved_tools_count = max(0, int(assistant_kwargs.get("thinking_tools_count", 0) or 0))
+                    except (TypeError, ValueError):
+                        saved_tools_count = 0
 
-                if not extracted_tags and not extracted_canvas_context and not extracted_file_context:
-                    instruction_match = re.search(r"(?:^|\n)Instructions for this request only:\s*(.+?)\s*$", content)
-                    if instruction_match:
-                        extracted_tags = [t.strip() for t in instruction_match.group(1).split(",") if t.strip()]
-                        clean_text = content[:instruction_match.start()].rstrip()
+                    if think_match:
+                        thought_body = think_match.group(1).strip()
+                        clean_answer = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
+                        saved_thinking_had_activity = True
+                    else:
+                        thought_body = ""
 
-                # Инструкция тегов хранится в самом сообщении для стабильности истории/кэша,
-                # но в карточке пользователя показывается только исходный вопрос.
-                if extracted_tags and not tag_match and not extracted_canvas_context and not extracted_file_context:
-                    clean_text = self._strip_tag_instruction_for_display(clean_text, extracted_tags)
+                    if think_match or saved_thinking_had_activity:
+                        t_turn = ThoughtMessageTurn(parent=self.turns_container, defer_body=True)
+                        if thought_body:
+                            t_turn.append_thought(thought_body)
+                        t_turn.tools_count = saved_tools_count
+                        t_turn.auto_collapse(elapsed_seconds=saved_thinking_seconds)
+                        t_turn.delete_requested.connect(self._on_turn_delete_requested)
+                        t_turn.create_branch_requested.connect(self._on_create_branch_from_turn)
+                        t_turn.content_edited.connect(lambda: self._sync_session_to_disk(allow_truncate=True))
+                        self.turns_layout.insertWidget(self.turns_layout.count() - 1, t_turn)
+                        from ui.views.chat_references import restore_turn
+                        restore_turn(t_turn, assistant_kwargs.get('chat_thought') or {})
 
-                extracted_attachments = list(user_kwargs.get("attachments") or [])
-                turn = UserMessageTurn(
-                    text=clean_text,
-                    display_text=user_kwargs.get("task_status_display") if user_kwargs.get("task_status_check") else None,
-                    tags=extracted_tags,
-                    attachments=extracted_attachments,
-                    canvas_context=extracted_canvas_context,
-                    file_context=extracted_file_context,
-                    attachment_resolver=self._resolve_attachment_for_ui,
-                    parent=self.turns_container,
-                )
-                turn.delete_requested.connect(self._on_turn_delete_requested)
-                turn.retry_requested.connect(self._on_turn_retry_requested)
-                turn.create_branch_requested.connect(self._on_create_branch_from_turn)
-                turn.content_edited.connect(self._sync_session_to_disk)
-                self.turns_layout.insertWidget(self.turns_layout.count() - 1, turn)
-                self.user_turn_widgets.append(turn)
-                from ui.views.chat_references import restore_turn
-                restore_turn(turn, user_kwargs)
-            else:
-                think_match = re.search(r"<think>([\s\S]*?)</think>", content)
-                clean_answer = content
-                assistant_kwargs = dict(getattr(msg, "additional_kwargs", {}) or {})
-                from core.chat_runs import repair_steered_projection
-                assistant_kwargs = repair_steered_projection(assistant_kwargs, content)
-                saved_run_segments = assistant_kwargs.get("run_segments")
-                if isinstance(saved_run_segments, list) and self._render_saved_run_segments(saved_run_segments):
+                    if not clean_answer.strip():
+                        return
+                    a_turn = AssistantMessageTurn(parent=self.turns_container)
+                    a_turn.stamp_current_time()
+                    a_turn.delete_requested.connect(self._on_turn_delete_requested)
+                    a_turn.create_branch_requested.connect(self._on_create_branch_from_turn)
+                    a_turn.content_edited.connect(lambda: self._sync_session_to_disk(allow_truncate=True))
+                    a_turn.append_content(clean_answer)
+                    self.turns_layout.insertWidget(self.turns_layout.count() - 1, a_turn)
+                    from ui.views.chat_references import restore_turn
+                    restore_turn(a_turn, assistant_kwargs)
                     from ui.views.chat_resume import restore_controls
                     restore_controls(self, assistant_kwargs, first_card)
-                    return
 
-                saved_thinking_seconds = assistant_kwargs.get("thinking_seconds")
-                saved_thinking_had_activity = bool(assistant_kwargs.get("thinking_had_activity", False))
-                try:
-                    saved_tools_count = max(0, int(assistant_kwargs.get("thinking_tools_count", 0) or 0))
-                except (TypeError, ValueError):
-                    saved_tools_count = 0
-
-                if think_match:
-                    thought_body = think_match.group(1).strip()
-                    clean_answer = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
-                    saved_thinking_had_activity = True
-                else:
-                    thought_body = ""
-
-                if think_match or saved_thinking_had_activity:
-                    t_turn = ThoughtMessageTurn(parent=self.turns_container, defer_body=True)
-                    if thought_body:
-                        t_turn.append_thought(thought_body)
-                    t_turn.tools_count = saved_tools_count
-                    t_turn.auto_collapse(elapsed_seconds=saved_thinking_seconds)
-                    t_turn.delete_requested.connect(self._on_turn_delete_requested)
-                    t_turn.create_branch_requested.connect(self._on_create_branch_from_turn)
-                    t_turn.content_edited.connect(self._sync_session_to_disk)
-                    self.turns_layout.insertWidget(self.turns_layout.count() - 1, t_turn)
-                    from ui.views.chat_references import restore_turn
-                    restore_turn(t_turn, assistant_kwargs.get('chat_thought') or {})
-
-                if not clean_answer.strip():
-                    return
-                a_turn = AssistantMessageTurn(parent=self.turns_container)
-                a_turn.stamp_current_time()
-                a_turn.delete_requested.connect(self._on_turn_delete_requested)
-                a_turn.create_branch_requested.connect(self._on_create_branch_from_turn)
-                a_turn.content_edited.connect(self._sync_session_to_disk)
-                a_turn.append_content(clean_answer)
-                self.turns_layout.insertWidget(self.turns_layout.count() - 1, a_turn)
-                from ui.views.chat_references import restore_turn
-                restore_turn(a_turn, assistant_kwargs)
-                from ui.views.chat_resume import restore_controls
-                restore_controls(self, assistant_kwargs, first_card)
-
-        finally:
-            self._generation_insert_index = insertion_index
-            self.current_worker = rendering_worker
-            self._resume_target = resume_target
-            if msg.type != "human":
-                identity = object()
-                for index in range(first_card, self.turns_layout.count() - 1):
-                    turn = self.turns_layout.itemAt(index).widget()
-                    if isinstance(turn, (ThoughtMessageTurn, AssistantMessageTurn)):
-                        turn._display_group_id = identity
-            self.message_selection._turns_key = None
-            self.message_selection.turns()
-
+            finally:
+                self._generation_insert_index = insertion_index
+                self.current_worker = rendering_worker
+                self._resume_target = resume_target
+                if msg.type != "human":
+                    identity = object()
+                    for index in range(first_card, self.turns_layout.count() - 1):
+                        turn = self.turns_layout.itemAt(index).widget()
+                        if isinstance(turn, (ThoughtMessageTurn, AssistantMessageTurn)):
+                            turn._display_group_id = identity
+                self.message_selection._turns_key = None
+                self.message_selection.turns()
     def _finish_loaded_session(self):
+        pending_notice = getattr(self, '_pending_profile_notice', None)
+        self._pending_profile_notice = None
+        if pending_notice:
+            self._notify_profile_fallback(*pending_notice)
         self._set_session_loading(False)
         self.message_selection.schedule_layout_sync()
         self.timeline_rail.update_turns(self.user_turn_widgets)
         self.welcome_widget.hide()
         self.scroll_area.show()
+        # Restored user bubbles were measured while the feed was still hidden.
+        for turn in self.user_turn_widgets:
+            if isValid(turn):
+                turn._settle_text_layout()
 
         run_key = self._current_run_key()
         self.chat_references.refresh()
@@ -3247,10 +3598,10 @@ class ChatView(SessionHistoryMixin, QWidget):
         refresh_controls(self)
         self.current_worker = self._active_runs.get(run_key)
         if self.current_worker and self.current_worker.isRunning():
-            self._detached_runs.add(run_key)
             self._add_system_message(tr('ui.caption.2f073ae0fe0d'))
             self._set_send_button_running(True)
         self._position_history_at_end()
+        self._attach_active_run()
 
     def _snapshot_turn_messages(self, turns=None, *, include_prefix=False):
         """Serialize the given visible turns, preserving only their segments."""
@@ -3427,8 +3778,25 @@ class ChatView(SessionHistoryMixin, QWidget):
             return prefix + reconstructed_messages, prefix_history + new_history
         return reconstructed_messages, new_history
 
-    def _sync_session_to_disk(self, on_saved=None, on_failed=None):
+    @contextmanager
+    def _remote_render(self):
+        previous = self._applying_remote
+        self._applying_remote = True
+        try:
+            yield
+        finally:
+            self._applying_remote = previous
+
+    def _sync_session_to_disk(self, on_saved=None, on_failed=None, *, allow_truncate=False):
         """Пересобирает и сохраняет актуальные сообщения и теги через ядро."""
+        if self._applying_remote:
+            return                                  # история рисуется, не пишем
+        revision_at_entry = self._branch_revision
+        if revision_at_entry is None:
+            return                                  # версия неизвестна, писать нельзя
+        active = self._active_runs.get(self._current_run_key())
+        if active is not None and active.isRunning():
+            return   # во время запуска историю пишет ядро
         if not self.current_session_id or self._session_loading or self._history_prepending:
             return
         self.chat_references.refresh()
@@ -3441,12 +3809,14 @@ class ChatView(SessionHistoryMixin, QWidget):
         prefix_count, prefix_anchor = self._history_before, self._history_anchor
 
         def save_snapshot():
-            self.session_manager.replace_messages(
+            result = self.session_manager.replace_messages(
                 session_id=session_id,
                 messages=reconstructed_messages,
                 branch=branch,
                 preserve_prefix=prefix_count,
                 prefix_anchor=prefix_anchor,
+                base_revision=revision_at_entry,
+                allow_truncate=allow_truncate,
             )
             self.session_manager.update_metadata(
                 session_id,
@@ -3456,11 +3826,18 @@ class ChatView(SessionHistoryMixin, QWidget):
             # Removing an attachment from every branch/message makes a copied
             # session file orphaned. Cleanup is owned by the core as well.
             self.session_manager.cleanup_attachments(session_id)
+            return result
 
         def save_failed(error):
             if on_failed is not None:
                 on_failed(error)
             text = str(error or "").lower()
+            if ('stale_revision' in text or 'answer_would_be_lost' in text
+                    or 'история изменилась' in text or '409' in text or 'идёт генерация' in text):
+                # Снимок окна устарел: версия неизвестна, перечитываем ветку.
+                self._branch_revision = None
+                QTimer.singleShot(150, lambda: self.open_session(session_id, branch, force=True))
+                return
             connection_problem = (
                 "connection refused" in text
                 or "connecterror" in text
@@ -3477,7 +3854,8 @@ class ChatView(SessionHistoryMixin, QWidget):
                 return
             self._show_error_panel(tr('ui.caption.132d41b8b5c7', v0=error))
 
-        def save_succeeded(_result):
+        def save_succeeded(result):
+            self._branch_revision = int((result or {}).get('revision') or revision_at_entry or 0)
             anchor = reconstructed_messages[0].additional_kwargs.get('chat_id') if reconstructed_messages else None
             if (self.current_session_id, self.current_branch) == (session_id, branch) and self._history_before == prefix_count:
                 self._history_anchor = anchor
@@ -3773,7 +4151,7 @@ class ChatView(SessionHistoryMixin, QWidget):
         user_turn.delete_requested.connect(self._on_turn_delete_requested)
         user_turn.retry_requested.connect(self._on_turn_retry_requested)
         user_turn.create_branch_requested.connect(self._on_create_branch_from_turn)
-        user_turn.content_edited.connect(self._sync_session_to_disk)
+        user_turn.content_edited.connect(lambda: self._sync_session_to_disk(allow_truncate=True))
 
         count = self.turns_layout.count()
         self.turns_layout.insertWidget(count - 1, user_turn)
@@ -3782,8 +4160,6 @@ class ChatView(SessionHistoryMixin, QWidget):
         if not raw_request and not preserve_composer and self.input_controls.full_web_action.isChecked():
             message_kwargs['full_web_pages'] = True
             user_turn.chat_meta['full_web_pages'] = True
-        if not preserve_composer:
-            self.input_controls.full_web_action.setChecked(False)
         if not raw_request and not preserve_composer:
             selected_skills = self.input_controls.skills.consume()
             if selected_skills:
@@ -3830,12 +4206,13 @@ class ChatView(SessionHistoryMixin, QWidget):
         self.scroll_area.verticalScrollBar().setValue(self.scroll_area.verticalScrollBar().maximum())
 
         self._retry_mode_active = False
-        self._generation_insert_index = None
+        user_turn_index = self.turns_layout.indexOf(user_turn)
+        self._generation_insert_index = (user_turn_index + 1) if user_turn_index >= 0 else None
 
         self.active_thought_turn = ThoughtMessageTurn(parent=self.turns_container)
         self.active_thought_turn.delete_requested.connect(self._on_turn_delete_requested)
         self.active_thought_turn.create_branch_requested.connect(self._on_create_branch_from_turn)
-        self.active_thought_turn.content_edited.connect(self._sync_session_to_disk)
+        self.active_thought_turn.content_edited.connect(lambda: self._sync_session_to_disk(allow_truncate=True))
 
         count = self.turns_layout.count()
         self.turns_layout.insertWidget(count - 1, self.active_thought_turn)
@@ -4233,6 +4610,14 @@ class ChatView(SessionHistoryMixin, QWidget):
         return True
 
     def wheelEvent(self, event):
+        # Never forward a wheel that happened over the composer card (its text
+        # edit, buttons, model tile, send button). Those children ignore the
+        # wheel and the event would otherwise bubble into the message area.
+        widget = QApplication.widgetAt(event.globalPosition().toPoint())
+        input_card = getattr(self, 'input_card', None)
+        if widget is not None and input_card is not None and (widget is input_card or input_card.isAncestorOf(widget)):
+            event.accept()
+            return
         if self.scroll_area.isVisible():
             from PySide6.QtGui import QWheelEvent
             viewport = self.scroll_area.viewport()
@@ -4495,65 +4880,68 @@ class ChatView(SessionHistoryMixin, QWidget):
         self._ensure_active_thought_turn()
 
     def _fold_finished_run(self, worker):
-        segments = getattr(worker, 'completed_segments', None)
-        if segments is None:
-            return
-        if any(segment.get('type') == 'user_update' for segment in segments):
-            from ui.views.chat_steering import rebuild_run
-            rebuild_run(self, worker, segments)
-            return
-        owned = [self.turns_layout.itemAt(index).widget() for index in range(self.turns_layout.count())]
-        owned = [turn for turn in owned if isinstance(turn, (ThoughtMessageTurn, AssistantMessageTurn))
-                 and (getattr(turn, '_run_state', None) or {}).get('run_id') == worker.run_id]
-        thought_segments = [dict(item) for item in segments if item.get('type') in {'reasoning', 'tool'}]
-        final_segment = next((item for item in reversed(segments) if item.get('type') == 'assistant_final'), None)
-        first = next((turn for turn in owned if isinstance(turn, ThoughtMessageTurn) and not isinstance(turn, SubagentMessageTurn)), None)
-        final = next((turn for turn in reversed(owned) if isinstance(turn, AssistantMessageTurn)), None)
-        if thought_segments:
-            if first is None:
-                index = self.turns_layout.indexOf(owned[0]) if owned else None
-                first = self._create_thought_turn(insert_index=index, defer_body=True)
-                first._run_state = dict(worker.result_state or {'run_id': worker.run_id, 'status': 'completed'})
-            # Keep the first card's identity and collapse state. Rebuild its body
-            # lazily instead of moving widgets from unrelated saved turns.
-            first._reset_body_widgets()
-            first.transcript_segments = thought_segments
-            first.total_thought_text = '\n'.join(str(item.get('text') or '') for item in thought_segments if item.get('type') == 'reasoning')
-            first.tools_count = sum(item.get('type') == 'tool' for item in thought_segments)
-            first._defer_body = True
-            first.finish_thinking(sum(float(item.get('phase_seconds') or 0) for item in thought_segments))
-            if first.is_expanded:
-                first._materialize_thought_body()
-        if final_segment:
-            if final is None:
-                final = self._create_assistant_turn()
-                final._run_state = dict(worker.result_state or {'run_id': worker.run_id, 'status': 'completed'})
-            final.raw_content = str(final_segment.get('text') or '')
-            final.md_view.set_markdown(final.raw_content)
-            final.segment_kind = 'final'
-        subagent_segment = next((s for s in segments if s.get('type') == 'subagents'), None)
-        child_turn = next((turn for turn in owned if isinstance(turn, SubagentMessageTurn)), None)
-        if subagent_segment:
-            if child_turn is None:child_turn = self._create_subagent_turn()
-            child_turn.set_results(subagent_segment.get('results') or [])
-            child_turn._run_state = dict(worker.result_state or {'run_id':worker.run_id, 'status':'completed'})
-        for turn in owned:
-            if turn is first or (subagent_segment and turn is child_turn) or (final_segment and turn is final):
-                continue
-            self.turns_layout.removeWidget(turn)
-            turn.hide()
-            turn.deleteLater()
-        if first and final_segment and final and self.turns_layout.indexOf(first) > self.turns_layout.indexOf(final):
-            index = self.turns_layout.indexOf(final)
-            self.turns_layout.removeWidget(first)
-            self.turns_layout.insertWidget(index, first)
-        if subagent_segment:
-            self.turns_layout.removeWidget(child_turn)
-            index = self.turns_layout.indexOf(final) if final_segment else self.turns_layout.indexOf(first)+1 if first else self.turns_layout.count()-1
-            self.turns_layout.insertWidget(max(0,index), child_turn)
-        self.active_thought_turn = first if thought_segments else None
-        self.active_assistant_turn = final if final_segment else None
-
+        with self._remote_render():
+            segments = getattr(worker, 'completed_segments', None)
+            if not segments:
+                return   # нечего перестраивать: интерфейс не трогаем
+            if any(segment.get('type') == 'user_update' for segment in segments):
+                from ui.views.chat_steering import rebuild_run
+                rebuild_run(self, worker, segments)
+                return
+            owned = [self.turns_layout.itemAt(index).widget() for index in range(self.turns_layout.count())]
+            owned = [turn for turn in owned if isinstance(turn, (ThoughtMessageTurn, AssistantMessageTurn))
+                     and (getattr(turn, '_run_state', None) or {}).get('run_id') == worker.run_id]
+            thought_segments = [dict(item) for item in segments if item.get('type') in {'reasoning', 'tool'}]
+            final_segment = next((item for item in reversed(segments) if item.get('type') == 'assistant_final'), None)
+            first = next((turn for turn in owned if isinstance(turn, ThoughtMessageTurn) and not isinstance(turn, SubagentMessageTurn)), None)
+            final = next((turn for turn in reversed(owned) if isinstance(turn, AssistantMessageTurn)), None)
+            if thought_segments:
+                if first is None:
+                    index = self.turns_layout.indexOf(owned[0]) if owned else None
+                    first = self._create_thought_turn(insert_index=index, defer_body=True)
+                    first._run_state = dict(worker.result_state or {'run_id': worker.run_id, 'status': 'completed'})
+                # Keep the first card's identity and collapse state. Rebuild its body
+                # lazily instead of moving widgets from unrelated saved turns.
+                first._reset_body_widgets()
+                first.transcript_segments = thought_segments
+                first.total_thought_text = '\n'.join(str(item.get('text') or '') for item in thought_segments if item.get('type') == 'reasoning')
+                first.tools_count = sum(item.get('type') == 'tool' for item in thought_segments)
+                first._defer_body = True
+                first.finish_thinking(sum(float(item.get('phase_seconds') or 0) for item in thought_segments))
+                if first.is_expanded:
+                    first._materialize_thought_body()
+            if final_segment:
+                if final is None:
+                    final = self._create_assistant_turn()
+                    final._run_state = dict(worker.result_state or {'run_id': worker.run_id, 'status': 'completed'})
+                final.raw_content = str(final_segment.get('text') or '')
+                final.md_view.set_markdown(final.raw_content)
+                final.segment_kind = 'final'
+            subagent_segment = next((s for s in segments if s.get('type') == 'subagents'), None)
+            child_turn = next((turn for turn in owned if isinstance(turn, SubagentMessageTurn)), None)
+            if subagent_segment:
+                if child_turn is None:child_turn = self._create_subagent_turn()
+                child_turn.set_results(subagent_segment.get('results') or [])
+                child_turn._run_state = dict(worker.result_state or {'run_id':worker.run_id, 'status':'completed'})
+            if final_segment is None and not thought_segments:
+                return   # в проекции нет ни ответа, ни мыслей: ничего не удаляем
+            keep = [turn for turn in (first, child_turn if subagent_segment else None, final) if turn is not None]
+            for turn in owned:
+                if turn in keep:
+                    continue
+                self.turns_layout.removeWidget(turn)
+                turn.hide()
+                turn.deleteLater()
+            if first and final_segment and final and self.turns_layout.indexOf(first) > self.turns_layout.indexOf(final):
+                index = self.turns_layout.indexOf(final)
+                self.turns_layout.removeWidget(first)
+                self.turns_layout.insertWidget(index, first)
+            if subagent_segment:
+                self.turns_layout.removeWidget(child_turn)
+                index = self.turns_layout.indexOf(final) if final_segment else self.turns_layout.indexOf(first)+1 if first else self.turns_layout.count()-1
+                self.turns_layout.insertWidget(max(0,index), child_turn)
+            self.active_thought_turn = first if thought_segments else None
+            self.active_assistant_turn = final if final_segment else None
     def _on_finished(self):
         self._restore_answer_preview()
         if self.active_assistant_turn is not None:
@@ -4610,7 +4998,7 @@ class ChatView(SessionHistoryMixin, QWidget):
         self.message_selection.turns()
         self.message_selection.remove_turns([turn_widget])
         self.message_selection.prune_selection()
-        QTimer.singleShot(50, self._sync_session_to_disk)
+        QTimer.singleShot(50, lambda: self._sync_session_to_disk(allow_truncate=True))
 
     def _on_turn_retry_requested(self, user_turn: UserMessageTurn):
         if self._preparing_attachments or self._pending_retry is not None:
@@ -4689,7 +5077,7 @@ class ChatView(SessionHistoryMixin, QWidget):
 
         # Persist deletion before the stream takes the core's session lock.
         # An error, cancellation or reload must not resurrect the old answer.
-        self._sync_session_to_disk(on_saved=start_retry, on_failed=abort_retry)
+        self._sync_session_to_disk(on_saved=start_retry, on_failed=abort_retry, allow_truncate=True)
 
     def _on_create_branch_from_turn(self, turn_widget: QWidget):
         if not self.current_session_id:
@@ -4769,14 +5157,17 @@ class ChatView(SessionHistoryMixin, QWidget):
 
     def _on_error(self, err: str):
         self._restore_answer_preview()
+        self._generation_insert_index = None
         if self.active_thought_turn:
             self.active_thought_turn.finish_thinking()
         if err == "CONNECTION_OFFLINE":
-            self._show_error_panel(tr("chat_core_offline_hint", "Ядро агента отключено."))
+            self._show_error_panel(tr("core_disabled_hint"))
+        elif str(err).startswith("PROFILE_KEY_TRANSFER_FAILED::"):
+            self._show_error_panel(tr('ui.caption.profile_key_transfer_failed_daf68763e329', v0=str(err).split('::', 1)[1]))
         elif str(err).startswith("ATTACHMENT_ERROR::"):
             self._show_error_panel(tr('ui.caption.cac48c8ef253', v0=str(err).split('::', 1)[1]))
         else:
-            self._show_error_panel(tr('ui.caption.47eaa39a9c97', v0=err))
+            self._show_error_panel(str(err), from_core=True)
         self._sync_session_to_disk()
         self._finish_generation()
 
@@ -4876,6 +5267,174 @@ class ChatView(SessionHistoryMixin, QWidget):
             return None
         return self.current_session_id, self.current_branch
 
+    def _run_answer_text(self, run_id) -> str:
+        """Текст ответа, который сейчас показан для этого запуска."""
+        parts = []
+        for index in range(self.turns_layout.count()):
+            turn = self.turns_layout.itemAt(index).widget()
+            if not isinstance(turn, AssistantMessageTurn):
+                continue
+            if (getattr(turn, '_run_state', None) or {}).get('run_id') != run_id:
+                continue
+            text = str(getattr(turn, 'raw_content', '') or '').strip()
+            if text:
+                parts.append(text)
+        return '\n'.join(parts)
+
+    def _reload_authoritative(self, run_key):
+        """Ядро — источник правды: сверяем видимую историю с сохранённой."""
+        if self._current_run_key() != run_key or self._session_loading:
+            return
+        if self._retry_mode_active or getattr(self, '_resume_target', None) is not None:
+            return
+        self.open_session(*run_key, force=True)
+
+    def _attach_active_run(self):
+        """Догрузить запуск, идущий в этой ветке, с того места, где окно остановилось."""
+        run_key = self._current_run_key()
+        if not run_key or run_key in self._active_runs:
+            return
+        session_id, branch = run_key
+        self.run_state_runner.submit(
+            lambda: run_api.list_runs(session_id, branch, include_finished=False),
+            lambda runs, key=run_key: self._attach_active_run_received(key, runs),
+            lambda _error: None,
+        )
+
+    def _attach_active_run_received(self, run_key, runs):
+        if run_key != self._current_run_key() or not runs:
+            return
+        brief = runs[0]
+        run_id = str(brief.get('run_id') or '')
+        if not run_id or run_key in self._active_runs:
+            return
+        self.run_state_runner.submit(
+            lambda: run_api.run_state(run_id),
+            lambda state, key=run_key: self._start_following_run(key, state),
+            lambda _error: None,
+        )
+
+    def _start_following_run(self, run_key, state):
+        if run_key != self._current_run_key():
+            return
+        run_id = str(state.get('run_id') or '')
+        if not run_id or run_key in self._active_runs:
+            return
+        # 1. Подписчик создаётся до рендера: карточки получат _run_state.run_id.
+        worker = ChatStreamWorker(
+            messages=[], base_url=core_process.base_url,
+            session_id=run_key[0], branch=run_key[1],
+            follow_run_id=run_id, follow_after=int(state.get('seq') or 0),
+            follow_epoch=str(state.get('epoch') or ''), parent=self,
+        )
+        self.current_worker = worker
+        segments = state.get('segments') or []
+        if segments:
+            self._drop_run_turns(run_id)
+            self._render_saved_run_segments(segments)
+            self._bind_active_run_turns(run_id, segments)
+        else:
+            # Запуск ещё ничего не сказал. Существующие карточки этого запуска
+            # (например, заглушка из истории) не удаляем, иначе экран пустеет.
+            existing = [self.turns_layout.itemAt(i).widget() for i in range(self.turns_layout.count())]
+            existing = [turn for turn in existing if
+                        (getattr(turn, '_run_state', None) or {}).get('run_id') == run_id]
+            if not existing:
+                self._ensure_active_thought_turn()
+            else:
+                thoughts = [turn for turn in existing if isinstance(turn, ThoughtMessageTurn)]
+                answers = [turn for turn in existing if isinstance(turn, AssistantMessageTurn)]
+                self.active_thought_turn = thoughts[-1] if thoughts else None
+                self.active_assistant_turn = answers[-1] if answers else None
+        self._register_and_start_worker(worker)
+        self._set_send_button_running(True)
+        self._restore_run_pause(state.get('pending_request'))
+
+    def _drop_run_turns(self, run_id):
+        for index in range(self.turns_layout.count() - 1, -1, -1):
+            turn = self.turns_layout.itemAt(index).widget()
+            if turn is None:
+                continue
+            if (getattr(turn, '_run_state', None) or {}).get('run_id') == run_id:
+                self.turns_layout.removeWidget(turn)
+                turn.hide()
+                turn.deleteLater()
+
+    def _bind_active_run_turns(self, run_id, segments):
+        """Продолжение потока должно попадать в последние карточки запуска."""
+        thoughts, answers = [], []
+        for index in range(self.turns_layout.count()):
+            turn = self.turns_layout.itemAt(index).widget()
+            if (getattr(turn, '_run_state', None) or {}).get('run_id') != run_id:
+                continue
+            if isinstance(turn, ThoughtMessageTurn):
+                thoughts.append(turn)
+            elif isinstance(turn, AssistantMessageTurn):
+                answers.append(turn)
+        last = str((segments[-1] if segments else {}).get('type') or '')
+        self.active_thought_turn = thoughts[-1] if last in {'reasoning', 'tool'} and thoughts else None
+        self.active_assistant_turn = answers[-1] if last in {'assistant_stream', 'assistant_final'} and answers else None
+        if self.active_thought_turn is not None and not self.active_thought_turn._timer.isActive():
+            self.active_thought_turn.resume_thinking()
+
+    def _on_run_snapshot(self, payload):
+        with self._remote_render():
+            run_id = str(payload.get('run_id') or '')
+            segments = payload.get('segments') or []
+            if not run_id or not segments:
+                return
+            if payload.get('gap'):
+                self._add_system_message(tr('ui.caption.9b4d6e01c873'))
+            self._drop_run_turns(run_id)
+            self._render_saved_run_segments(segments)
+            self._bind_active_run_turns(run_id, segments)
+    def _restore_run_pause(self, payload):
+        if not payload:
+            return
+        self._show_pipeline_pause(payload)
+
+    def _poll_runs(self):
+        if self._session_loading or not core_process.is_running():
+            return
+        self.run_state_runner.submit(lambda: run_api.list_runs(include_finished=True),
+                                     self._poll_runs_received, lambda _error: None)
+
+    def _poll_runs_received(self, runs):
+        from ui.generation_status import generation_status
+        newest = {}
+        for item in runs or []:
+            session_id = str(item.get('session_id') or '')
+            if not session_id:
+                continue
+            branch = str(item.get('branch') or 'main')
+            key = (session_id, branch)
+            stamp = float(item.get('created_at') or 0.0)
+            if key not in newest or stamp >= newest[key][0]:
+                newest[key] = (stamp, str(item.get('run_id') or ''), str(item.get('status') or ''))
+        mapping = {'running': 'running', 'awaiting': 'awaiting', 'completed': 'finished',
+                   'stopped': 'stopped', 'interrupted': 'error', 'error': 'error',
+                   'unavailable': 'error'}
+        for (session_id, branch), (_stamp, run_id, status) in newest.items():
+            worker = self._active_runs.get((session_id, branch))
+            if worker is not None and worker.isRunning():
+                continue                     # живой поток сам знает своё состояние
+            mapped = mapping.get(status, '')
+            if not mapped:
+                continue
+            if run_id and self._reported_runs.get(run_id) == mapped:
+                continue                     # этот запуск уже применён один раз
+            if run_id:
+                self._reported_runs[run_id] = mapped
+            generation_status.set(session_id, branch, mapped)
+            if (mapped not in {'running', 'awaiting'}
+                    and (session_id, branch) == self._current_run_key()):
+                # Запуск завершился, а окно на этой ветке: сверяем историю с ядром.
+                from ui.qt_deferred import defer
+                defer(200, self, lambda key=(session_id, branch): self._reload_authoritative(key))
+        if len(self._reported_runs) > 500:
+            for stale_id in list(self._reported_runs)[:250]:
+                self._reported_runs.pop(stale_id, None)
+
     def _register_and_start_worker(self, worker: ChatStreamWorker):
         self._clear_error_panel()
         run_key = self._current_run_key()
@@ -4891,6 +5450,9 @@ class ChatView(SessionHistoryMixin, QWidget):
             lambda kind, identity, key=run_key, w=worker: self._route_run_event(key, w, self._on_message_identity, kind, identity))
         worker.pipeline_notification.connect(lambda payload, key=run_key, w=worker: self._route_run_event(key, w, lambda event: render_notification(self, event), payload))
         worker.pipeline_paused.connect(lambda payload, key=run_key, w=worker: self._route_run_event(key, w, self._show_pipeline_pause, payload))
+        worker.run_snapshot_received.connect(
+            lambda payload, key=run_key, w=worker: self._route_run_event(key, w, self._on_run_snapshot, payload)
+        )
         self._active_runs[run_key] = worker
         self.current_worker = worker
         from ui.views.chat_resume import mark_run
@@ -4957,12 +5519,25 @@ class ChatView(SessionHistoryMixin, QWidget):
         handler(*args)
 
     def _on_run_finished(self, run_key, worker):
+        self._drop_cached_session(run_key)   # снимок сессии устарел: читаем с диска
+        if bool(getattr(worker, 'persist_result', True)):
+            # Ядро — автор истории; окно узнает актуальную версию при перечитывании.
+            self._branch_revision = None
+        if getattr(worker, 'ended_without_done', False) and not worker.was_cancelled:
+            self._active_runs.pop(run_key, None)
+            if run_key == self._current_run_key():
+                self.current_worker = None
+                from ui.qt_deferred import defer
+                defer(1500, self, lambda key=run_key:
+                      self.open_session(*key, force=True) if self._current_run_key() == key else None)
+            return
         if self._active_runs.get(run_key) is not worker:
             return
         if run_key in self._session_cache:
             self._session_cache[run_key]['stale'] = True
         self._active_runs.pop(run_key, None)
         self._update_generation_status('stopped' if bool(getattr(worker, 'was_cancelled', False)) else 'finished', run_key)
+        self._reported_runs[worker.run_id] = 'stopped' if bool(getattr(worker, 'was_cancelled', False)) else 'finished'
         was_detached = run_key in self._detached_runs
         self._detached_runs.discard(run_key)
         if run_key == self._current_run_key() and not was_detached:
@@ -4977,15 +5552,20 @@ class ChatView(SessionHistoryMixin, QWidget):
             if not was_cancelled and state.get('status') == 'completed':
                 self._fold_finished_run(worker)
             self._on_finished()
-            if was_cancelled:
-                # A cancelled stream has no atomic server-side "done" save.
-                # Persist the partial visible state only after cancellation has
-                # released the core's per-session lock.
+            if was_cancelled and not bool(getattr(worker, 'persist_result', True)):
+                # Ядро сохраняет частичный результат само. Окно дописывает
+                # историю только для запусков, которые её не сохраняют (ретрай).
                 self._sync_session_to_disk()
+            if (not was_cancelled and state.get('status') == 'completed'
+                    and not self._run_answer_text(worker.run_id)):
+                # Ответ потерялся по дороге: перечитываем сохранённое ядром.
+                from ui.qt_deferred import defer
+                defer(300, self, lambda key=run_key: self._reload_authoritative(key))
             from ui.views.chat_resume import refresh_controls
             refresh_controls(self)
         elif run_key == self._current_run_key():
             self.current_worker = None
+            self._generation_insert_index = None
             self._set_send_button_running(False)
             from ui.qt_deferred import defer
             defer(100, self, lambda key=run_key:
@@ -4995,12 +5575,24 @@ class ChatView(SessionHistoryMixin, QWidget):
         event_bus.sessions_updated.emit()
 
     def _on_run_error(self, run_key, worker, error):
+        self._drop_cached_session(run_key)
+        if bool(getattr(worker, 'persist_result', True)):
+            self._branch_revision = None
+        if getattr(worker, 'follow_run_id', '') and not worker.was_cancelled:
+            self._active_runs.pop(run_key, None)
+            if run_key == self._current_run_key():
+                self.current_worker = None
+                from ui.qt_deferred import defer
+                defer(1500, self, lambda key=run_key:
+                      self.open_session(*key, force=True) if self._current_run_key() == key else None)
+            return
         if self._active_runs.get(run_key) is not worker:
             return
         if run_key in self._session_cache:
             self._session_cache[run_key]['stale'] = True
         self._active_runs.pop(run_key, None)
         self._update_generation_status('stopped' if worker.was_cancelled or not core_process.is_running() else 'error', run_key)
+        self._reported_runs[worker.run_id] = 'stopped' if worker.was_cancelled or not core_process.is_running() else 'error'
         was_visible = run_key == self._current_run_key()
         self._detached_runs.discard(run_key)
         if was_visible:
@@ -5079,12 +5671,22 @@ class ChatView(SessionHistoryMixin, QWidget):
         count = self.turns_layout.count()
         self.turns_layout.insertWidget(count - 1, label)
 
+    def _notify_profile_fallback(self, old_id, new_id):
+        key = (self.current_session_id, old_id)
+        if key in self._profile_fallback_notified_keys:
+            return
+        self._profile_fallback_notified_keys.add(key)
+        new_record = next((item for item in self.model_selector.settings.get('connections', []) if item.get('id') == new_id), None)
+        new_name = str(new_record.get('name') or new_record.get('model') or new_id) if new_record else str(new_id)
+        self._add_system_message(tr('ui.caption.ecfc8b8de635', v0=old_id, v1=new_name))
+
     def _retranslate(self):
-        bind_caption(self.input_edit, tr("chat_placeholder", "Задайте вопрос, отправьте задачу или код..."), setter='setPlaceholderText')
+        bind_caption(self.input_edit, tr("chat_placeholder", "Type a request..."), setter='setPlaceholderText')
         if not (self.current_worker and self.current_worker.isRunning()):
             set_text(self.send_btn, 'ui.chat_view.ctrl_enter_31af')
 
     def shutdown_runs(self):
+        self.run_poll_timer.stop()
         self.input_state.stash()
         self._delete_temporary_attachment_sources(self._pending_attachments)
         self._pending_attachments.clear()

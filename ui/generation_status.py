@@ -3,8 +3,11 @@ from ui.i18n import tr
 import json
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, Qt, QRectF, QSaveFile, QIODevice
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem, QToolTip, QStyle
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import (QApplication, QStyledItemDelegate, QStyleOptionViewItem,
+    QToolTip, QStyle)
+from ui.widgets.commit_on_outside import OutsideCommitDelegate
+from shiboken6 import isValid
 from ui.event_bus import event_bus
 from ui.app_state import app_state
 from core.paths import APP_PATHS
@@ -14,7 +17,12 @@ STATES = {
     'finished': ('#22c55e', tr('ui.caption.ef05d57959cf')),
     'error': ('#ef4444', tr('ui.caption.cc5a2561f251')),
     'stopped': ('#f97316', tr('ui.caption.3028fa0907c0')),
+    'awaiting': ('#f59e0b', tr('ui.caption.a3f1c9e7b024')),
 }
+
+# Пользовательская метка сессии/ветки: отдельный цвет, чтобы её не путали
+# с индикатором состояния генерации.
+MARK_COLOR = '#38bdf8'
 
 
 class GenerationStatus(QObject):
@@ -74,6 +82,9 @@ class GenerationStatus(QObject):
     def set(self, session, branch, state):
         if not session or state not in STATES:
             return
+        current = self.states.get((session, branch))
+        if current is not None and current[0] == state:
+            return   # ничего не изменилось: не мигаем и не пишем файл
         self.sequence += 1
         self.states[(session, branch)] = (state, self.sequence)
         self.seen.discard((session, branch))
@@ -170,13 +181,100 @@ class GenerationStatus(QObject):
 generation_status = GenerationStatus()
 
 
+def _indicator_keys(index):
+    """(session_id, branch, kind, mark_key) для строки дерева или None."""
+    data = index.data(Qt.UserRole) or {}
+    kind = data.get('type')
+    if kind not in {'session', 'branch'}:
+        return None
+    session_id = str(data.get('session_id') or '')
+    if not session_id:
+        return None
+    branch = str(data.get('branch') or 'main') if kind == 'branch' else 'main'
+    return session_id, branch, kind
+
+
+def _indicator_state(index):
+    keys = _indicator_keys(index)
+    if keys is None:
+        return ''
+    session_id, branch, kind = keys
+    return generation_status.unread_state(session_id, branch if kind == 'branch' else None)
+
+
+def _indicator_mark(index):
+    keys = _indicator_keys(index)
+    if keys is None:
+        return ''
+    session_id, branch, _kind = keys
+    return app_state.session_marks.get((session_id, branch), '') or ''
+
+
+def paint_session_indicators(painter, option, index):
+    """Рисует строку дерева: содержимое, затем точки метки и статуса."""
+    view = option.widget
+    delegate = view.itemDelegate() if view is not None else None
+    style = view.style() if view is not None else QApplication.style()
+
+    adjusted = QStyleOptionViewItem(option)
+    if delegate is not None:
+        delegate.initStyleOption(adjusted, index)
+
+    state = _indicator_state(index)
+    mark = _indicator_mark(index)
+
+    # Метка живёт слева от иконки: содержимое сдвигается, иначе точка её перекроет.
+    target = adjusted
+    if mark:
+        target = QStyleOptionViewItem(adjusted)
+        target.rect = adjusted.rect.adjusted(12, 0, 0, 0)
+
+    if state:
+        text_rect = style.subElementRect(QStyle.SE_ItemViewItemText, target,
+                                         target.widget or view)
+        if text_rect.isValid():
+            target.text = target.fontMetrics.elidedText(
+                target.text, target.textElideMode, max(0, text_rect.width() - 20))
+
+    style.drawControl(QStyle.CE_ItemViewItem, target, painter, target.widget or view)
+
+    if not (state or mark):
+        return
+    center_y = option.rect.center().y()
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    if mark:
+        painter.setBrush(QColor(MARK_COLOR))
+        painter.drawEllipse(QRectF(option.rect.left() + 4, center_y - 4, 8, 8))
+    if state:
+        painter.setBrush(QColor((STATES.get(state) or ('#94a3b8', ''))[0]))
+        painter.drawEllipse(QRectF(option.rect.right() - 15, center_y - 4, 8, 8))
+    painter.restore()
+
+
+def session_indicator_tip(event, option, index):
+    """Подсказка в зависимости от того, над какой точкой стоит курсор."""
+    x = event.pos().x()
+    if x <= option.rect.left() + 16:
+        return _indicator_mark(index)
+    if x >= option.rect.right() - 20:
+        state = _indicator_state(index)
+        entry = STATES.get(state)
+        return entry[1] if entry else ''
+    return ''
+
+
 class SessionStatusDelegate(QStyledItemDelegate):
     def __init__(self, tree):
         super().__init__(tree)
         generation_status.changed.connect(self.refresh)
+        app_state.marks_changed.connect(self.refresh)
 
     def refresh(self, *_):
-        self.parent().viewport().update()
+        parent = self.parent()
+        if parent is not None and isValid(parent):
+            parent.viewport().update()
 
     @staticmethod
     def status(index):
@@ -187,31 +285,48 @@ class SessionStatusDelegate(QStyledItemDelegate):
             data.get('branch', 'main') if data.get('type') == 'branch' else None)
 
     def paint(self, painter, option, index):
-        state = self.status(index)
-        adjusted = QStyleOptionViewItem(option)
-        self.initStyleOption(adjusted, index)
-        if state:
-            style = adjusted.widget.style()
-            text_rect = style.subElementRect(QStyle.SE_ItemViewItemText, adjusted, adjusted.widget)
-            adjusted.text = adjusted.fontMetrics.elidedText(
-                adjusted.text, adjusted.textElideMode, max(0, text_rect.width()-20))
-        adjusted.widget.style().drawControl(QStyle.CE_ItemViewItem, adjusted, painter, adjusted.widget)
-        if state:
-            painter.save()
-            from PySide6.QtGui import QPainter
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(STATES[state][0]))
-            painter.drawEllipse(QRectF(option.rect.right()-15, option.rect.center().y()-4, 8, 8))
-            painter.restore()
+        paint_session_indicators(painter, option, index)
 
     def helpEvent(self, event, view, option, index):
-        state = self.status(index)
-        if state and event.pos().x() >= option.rect.right()-20:
-            QToolTip.showText(event.globalPos(), STATES[state][1], view)
+        tip = session_indicator_tip(event, option, index)
+        if tip:
+            QToolTip.showText(event.globalPos(), tip, view)
+            return True
+        return super().helpEvent(event, view, option, index)
+
+
+class SessionStatusCommitDelegate(OutsideCommitDelegate):
+    """Индикаторы статуса/метки плюс существующее инлайн-переименование.
+
+    Оба дерева ставят ровно один делегат: раньше второй вызов
+    setItemDelegate(OutsideCommitDelegate(...)) затирал индикаторы.
+    createEditor/updateEditorGeometry/setEditorData наследуются без изменений.
+    """
+    def __init__(self, tree):
+        super().__init__(tree)
+        generation_status.changed.connect(self.refresh)
+        app_state.marks_changed.connect(self.refresh)
+
+    def refresh(self, *_):
+        parent = self.parent()
+        if parent is not None and isValid(parent):
+            parent.viewport().update()
+
+    def paint(self, painter, option, index):
+        paint_session_indicators(painter, option, index)
+
+    def helpEvent(self, event, view, option, index):
+        tip = session_indicator_tip(event, option, index)
+        if tip:
+            QToolTip.showText(event.globalPos(), tip, view)
             return True
         return super().helpEvent(event, view, option, index)
 
 
 def install_session_status(tree):
     tree.setItemDelegate(SessionStatusDelegate(tree))
+
+
+def install_session_status_commit(tree):
+    """Единственный делегат дерева: индикаторы и переименование вместе."""
+    tree.setItemDelegate(SessionStatusCommitDelegate(tree))

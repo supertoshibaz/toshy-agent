@@ -56,7 +56,7 @@ class WindowResizeController(QObject):
             (Qt.RightEdge | Qt.BottomEdge, Qt.SizeFDiagCursor),
         )]
         window.layout().setSizeConstraint(QLayout.SetNoConstraint)
-        window.setMinimumSize(1, 1)
+        window.setMinimumSize(480, 270)
         window.installEventFilter(self)
         self.position()
 

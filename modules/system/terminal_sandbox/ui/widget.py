@@ -276,15 +276,26 @@ class TerminalWidget(QWidget):
         self.bindings=QTreeWidget(bindings); self.bindings.setHeaderHidden(True)
         self.bindings.itemChanged.connect(self.binding_changed)
         box.addWidget(self.bindings); add_caption_tab(tabs, bindings, tr('ui.caption.70e1cbc1e4e8'))
-        self.save_button=localize(QPushButton(''), 'ui.widget.save_settings_d325'); self.save_button.clicked.connect(self.save); layout.addWidget(self.save_button)
-        self.stop_button,self.reset_button,self.delete_button=[set_icon(QToolButton(page), name, square=True) for name in ('stop', 'refresh', 'trash')]
-        for button, key in zip((self.stop_button,self.reset_button,self.delete_button), ('ui.widget.stop_3396','ui.widget.recreate_669f','ui.widget.delete_be99')):
+        self.save_button = set_icon(QToolButton(page), 'save', square=True)
+        self.save_button.setObjectName('TerminalToolbarButton')
+        self.save_button.setFixedSize(28, 28)
+        set_text(self.save_button, 'ui.widget.save_settings_d325', setter='setToolTip')
+        self.save_button.clicked.connect(self.save)
+        layout.addWidget(self.save_button, 0, Qt.AlignLeft)
+        self.toolbar_save_button = set_icon(QToolButton(page), 'save', square=True)
+        self.toolbar_save_button.setObjectName('TerminalToolbarButton')
+        self.toolbar_save_button.setFixedSize(28, 28)
+        set_text(self.toolbar_save_button, 'ui.widget.save_settings_d325', setter='setToolTip')
+        self.toolbar_save_button.clicked.connect(self.save)
+        self.reset_button,self.stop_button,self.delete_button=[set_icon(QToolButton(page), name, square=True) for name in ('refresh', 'stop', 'trash')]
+        for button, key in zip((self.reset_button,self.stop_button,self.delete_button), ('ui.widget.recreate_669f','ui.widget.stop_3396','ui.widget.delete_be99')):
             button.setObjectName('TerminalToolbarButton')
             button.setFixedSize(28, 28)
             set_text(button, key, setter='setToolTip')
         self.control_row=QHBoxLayout()
         self.control_row.setSpacing(4)
-        for button,action in [(self.stop_button,'stop'),(self.reset_button,'reset'),(self.delete_button,'delete')]:
+        self.control_row.addWidget(self.toolbar_save_button)
+        for button,action in [(self.reset_button,'reset'),(self.stop_button,'stop'),(self.delete_button,'delete')]:
             button.clicked.connect(lambda checked=False,action=action:self.control(action)); self.control_row.addWidget(button)
         self.control_row.addStretch()
         layout.insertLayout(0, self.control_row)
@@ -551,11 +562,13 @@ class TerminalWidget(QWidget):
         self.notice(message)
         self.console.set_input_enabled(False)
         self.save_button.setEnabled(False)
+        self.toolbar_save_button.setEnabled(False)
         def done(result):
             if not isValid(self):
                 return
             self.action_busy = False
             self.save_button.setEnabled(True)
+            self.toolbar_save_button.setEnabled(True)
             if success:
                 success(result)
             self.poll()
@@ -564,6 +577,7 @@ class TerminalWidget(QWidget):
                 return
             self.action_busy = False
             self.save_button.setEnabled(True)
+            self.toolbar_save_button.setEnabled(True)
             self.notice(str(error))
             self.timer.setInterval(6000)
             self.console.set_input_enabled(getattr(self, 'allow_input', False))

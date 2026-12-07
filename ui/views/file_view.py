@@ -10,6 +10,7 @@ from ui.icons import set_icon, symbol_button
 from ui.styles.binding import apply_style
 
 from ui.file_saving import write_text
+import math
 import os
 import re
 import hashlib
@@ -1514,13 +1515,6 @@ class VSCodeEditor(QPlainTextEdit):
 
         from .editor_diagnostics import DiagnosticStatuses
         self.line_status_map = DiagnosticStatuses(self._diagnostic_index, self.suppressed_line)
-        if not self.isReadOnly() and self.line_status_map.get(cursor_line) is None:
-            line_sel = QTextEdit.ExtraSelection()
-            line_sel.format.setBackground(theme_manager.color('background.surface'))
-            line_sel.format.setProperty(QTextFormat.FullWidthSelection, True)
-            line_sel.cursor = self.textCursor()
-            line_sel.cursor.clearSelection()
-            extra_selections.append(line_sel)
 
         diagnostic_key = (self._content_revision, self._decoration_revision,
                           self.suppressed_line, first, last)
@@ -1574,6 +1568,34 @@ class VSCodeEditor(QPlainTextEdit):
         self.minimap.update()
         if hasattr(self, "outline_rail"):
             self.outline_rail.update()
+
+    def active_line_marker_rect(self) -> Optional[QRect]:
+        """A single integer-pixel rectangle for the active line background.
+
+        Geometry comes from the QTextLine of the visual line the caret sits on
+        (important for soft word-wrap in Markdown) and is rounded EXACTLY ONCE,
+        so Qt does not paint the line background as two rectangles with
+        different rounding (see diagnostics/editor_active_line_highlight_fix.md).
+        """
+        if self.isReadOnly():
+            return None
+        cursor = self.textCursor()
+        block = cursor.block()
+        if not block.isValid() or not block.isVisible():
+            return None
+        # A line with diagnostics owns its own background — don't override it.
+        if self.line_status_map.get(block.blockNumber()) is not None:
+            return None
+        layout = block.layout()
+        line = layout.lineForTextPosition(cursor.positionInBlock()) if layout else None
+        if line is None or not line.isValid():
+            return None
+        origin = self.blockBoundingGeometry(block).translated(self.contentOffset()).topLeft()
+        top = int(math.floor(origin.y() + line.y()))
+        bottom = int(math.ceil(origin.y() + line.y() + line.height()))
+        if bottom <= top:
+            return None
+        return QRect(0, top, max(1, self.viewport().width()), bottom - top)
 
     def navigate_to_heading(self, block_number: int):
         block = self.document().findBlockByNumber(int(block_number))
@@ -1853,6 +1875,20 @@ class VSCodeEditor(QPlainTextEdit):
                     self.markdown_handler.paint_markdown_elements(p)
                 finally:
                     p.end()
+
+        # Active line background: drawn as a single integer-pixel rectangle
+        # before the text, so Qt does not paint it as two rectangles with
+        # different rounding (see diagnostics/editor_active_line_highlight_fix.md).
+        rect = self.active_line_marker_rect()
+        if rect is not None:
+            marker = QPainter(self.viewport())
+            # Restrict to the repaint area: on a partial repaint (e.g. caret
+            # moving within a line) the background must not smudge glyphs that
+            # were already painted outside this area.
+            marker.setClipRect(event.rect())
+            marker.setRenderHint(QPainter.Antialiasing, False)
+            marker.fillRect(rect, theme_manager.color('background.surface'))
+            marker.end()
 
         from .text_alignment import apply_visible
         apply_visible(self)

@@ -6,6 +6,7 @@ from ui.themes.manager import theme_manager
 from ui.themes.resources import custom_theme, save_custom
 from ui.widgets.dialogs import Dialog, MessageBox, equal_buttons
 from ui.views.startup_view import SettingsPage, SettingRow
+from ui.scale_preferences import scale_preferences
 
 
 class CustomThemeDialog(Dialog):
@@ -69,6 +70,21 @@ class AppearanceSettingsPage(SettingsPage):
         self.languages = QComboBox(self)
         self.add_row(SettingRow(tr('appearance.theme'), tr('appearance.theme_description'), self.themes, parent=self))
         self.add_row(SettingRow(tr('appearance.language'), tr('appearance.language_description'), self.languages, parent=self))
+        self.scale = QComboBox(self)
+        for value in (50, 75, 100, 125, 150, 175, 200):
+            self.scale.addItem(f"{value}%", value)
+        self.scale.blockSignals(True)
+        self.scale.setCurrentIndex(self.scale.findData(scale_preferences.percent))
+        self.scale.blockSignals(False)
+        self.scale_row = SettingRow(
+            tr('appearance.scale'),
+            tr('appearance.scale_description'),
+            self.scale,
+            search_terms=('scale масштаб процент zoom интерфейса',),
+            parent=self,
+        )
+        self.add_row(self.scale_row)
+        self.scale.currentIndexChanged.connect(self.select_scale)
         controls = QWidget(self)
         row = QHBoxLayout(controls)
         row.setContentsMargins(0, 0, 0, 0)
@@ -148,6 +164,19 @@ class AppearanceSettingsPage(SettingsPage):
         except OSError as error:
             MessageBox.warning(self, tr('appearance.title'), str(error))
             self.refresh_tooltips()
+
+    def select_scale(self, *_):
+        value = self.scale.currentData()
+        if not value:
+            return
+        try:
+            scale_preferences.update(value)
+        except OSError as error:
+            MessageBox.warning(self, tr('appearance.title'), str(error))
+            self.scale.setCurrentIndex(self.scale.findData(scale_preferences.percent))
+            return
+        # Approach B applies the scale only after a full application restart.
+        self.restart_notice.setVisible(True)
 
     def select_language(self, *_):
         language = self.languages.currentData()

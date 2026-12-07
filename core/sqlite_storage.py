@@ -20,6 +20,16 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 APPLICATION_ID = 0x544F5348  # TOSH
+
+REVISION_PREFIX = 'branch_revision:'
+
+
+class RevisionConflict(Exception):
+    """Снимок истории сделан по устаревшей версии ветки."""
+
+    def __init__(self, current: int):
+        super().__init__('История изменилась')
+        self.current = int(current or 0)
 _locks_guard = threading.Lock()
 _locks = {}
 
@@ -192,6 +202,20 @@ class SQLiteStore:
                    (key, _dump(value)))
 
     @staticmethod
+    def _branch_revision(db, name: str) -> int:
+        return int(SQLiteStore._state(db, REVISION_PREFIX + name, 0) or 0)
+
+    @staticmethod
+    def _bump_revision(db, name: str) -> int:
+        value = SQLiteStore._branch_revision(db, name) + 1
+        SQLiteStore._set_state(db, REVISION_PREFIX + name, value)
+        return value
+
+    def read_branch_revision(self, name: str) -> int:
+        with self.connection() as db:
+            return self._branch_revision(db, name)
+
+    @staticmethod
     def _sequence(db, table, keys, values):
         """Update only changed rows and remove the truncated tail."""
         where = ' AND '.join(f'{key}=?' for key in keys)
@@ -311,9 +335,12 @@ class SQLiteStore:
                    (name, _dump(header), time.time()))
         self._sequence(db, 'messages', {'branch': name}, payload.get('messages') or [])
 
-    def write_branch(self, name, payload, *, activate=False):
+    def write_branch(self, name, payload, *, activate=False, expected_revision=None):
         maintenance = {'force': False}
         with self.connection(write=True, compact=maintenance) as db:
+            current = self._branch_revision(db, name)
+            if expected_revision is not None and int(expected_revision) != current:
+                raise RevisionConflict(current)
             old_count = db.execute('SELECT COUNT(*) FROM messages WHERE branch=?', (name,)).fetchone()[0]
             previous_runs = {row[0] for row in db.execute('SELECT DISTINCT run_id FROM messages WHERE branch=? AND run_id IS NOT NULL', (name,))}
             self._write_branch(db, name, payload)
@@ -322,11 +349,13 @@ class SQLiteStore:
             current_runs = {item.get('data', {}).get('additional_kwargs', {}).get('run_state', {}).get('run_id')
                             for item in payload.get('messages') or []}
             removed = self._prune_runs(db, candidates=previous_runs - current_runs)
+            revision = self._bump_revision(db, name)
             maintenance['force'] = old_count > len(payload.get('messages') or []) or bool(removed)
             if maintenance['force']:
                 self._prune_compactions(db)
             if activate:
                 self._activate(db, name)
+            return revision
 
     @staticmethod
     def _prune_runs(db, *, candidates=None, protected=()):
@@ -524,6 +553,7 @@ class SQLiteStore:
                     db.execute('UPDATE messages SET payload=? WHERE branch=? AND position=?',
                                (_dump(visible_message), branch, row[0]))
                     db.execute('UPDATE branches SET updated_at=? WHERE name=?', (time.time(), branch))
+                    self._bump_revision(db, branch)
 
     def read_run(self, run_id):
         with self.connection() as db:
@@ -560,6 +590,11 @@ class SQLiteStore:
             data['tools'] = {key: {'status': status} for key, status in db.execute(
                 "SELECT tool_id,json_extract(payload,'$.status') FROM run_tools WHERE run_id=?", (run_id,))}
             return data
+
+    def mark_running_as_interrupted(self) -> int:
+        with self.connection(write=True) as db:
+            cursor = db.execute("UPDATE runs SET status='interrupted' WHERE status='running'")
+            return cursor.rowcount
 
     def rename_session(self, session_id):
         with self.connection(write=True) as db:

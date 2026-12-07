@@ -1,5 +1,5 @@
 """Shared frameless application dialogs. Native file selectors are not involved."""
-from PySide6.QtCore import Qt, QTimer, QEvent
+from PySide6.QtCore import Qt, QTimer, QEvent, QSize
 from PySide6.QtGui import QMouseEvent, QPainter, QColor
 from PySide6.QtWidgets import (QDialog as QtDialog, QMessageBox as QtMessageBox,
     QFrame, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QToolButton,
@@ -61,8 +61,10 @@ class Dialog(QtDialog):
         self._backdrop = None
         self._resizable = resizable
         self._fitting = False
+        self._fitted = False
         self._dialog_title = None
         self._equalize_pending = False
+        self.installEventFilter(self)
         i18n.language_changed.connect(self._language_changed)
 
     def _equalize_actions(self):
@@ -118,20 +120,50 @@ class Dialog(QtDialog):
         content.addWidget(body)
 
     def _fit_contents(self):
-        if self._resizable or self._fitting:
+        if self._resizable:
+            return
+        if self._fitting:
+            # Реентерабельный вызов (например, из события раскладки) не должен
+            # выходить молча: окно осталось бы с нулевым минимумом и чужим максимумом.
+            QTimer.singleShot(0, self._fit_contents)
             return
         self._fitting = True
         try:
-            self.setMinimumSize(0, 0)
-            self.setMaximumSize(16777215, 16777215)
+            self.setMinimumSize(QSize(320, 200))
+            self.setMaximumSize(QSize(16777215, 16777215))
             self.adjustSize()
+            # Chrome пересобирает иерархию; без активации раскладок sizeHint
+            # считается по неактивной (пустой) геометрии.
+            self.layout().activate()
+            content = self.findChild(QWidget, 'ToshyDialogContent')
+            if content is not None and content.layout() is not None:
+                content.layout().activate()
+            hint = self.sizeHint().expandedTo(self.minimumSizeHint())
             available = self.screen().availableGeometry().size()
-            hint = self.sizeHint()
-            width = min(max(280, hint.width()), max(280, available.width() - 48))
-            height = min(hint.height(), max(180, available.height() - 48))
+            width = max(320, hint.width())
+            height = max(200, hint.height())
+            width = min(width, max(320, available.width() - 48))
+            height = min(height, max(200, available.height() - 48))
+            # Переносимый текст при ужатой ширине требует больше высоты.
+            required = self._required_height(width)
+            if required > height:
+                height = min(required, max(200, available.height() - 48))
             self.setFixedSize(width, height)
+            self._fitted = True
         finally:
             self._fitting = False
+
+    def _required_height(self, width):
+        """Минимальная высота при заданной ширине (переопределяют диалоги с переносом)."""
+        return 0
+
+    def eventFilter(self, watched, event):
+        # Пока окно не отфичено, любое изменение раскладки или повторный показ
+        # могут вернуть «полоску»: пересчитываем размер отложенно.
+        if (watched is self and not self._resizable and not self._fitted
+                and event.type() in (QEvent.LayoutRequest, QEvent.Show)):
+            QTimer.singleShot(0, self._fit_contents)
+        return super().eventFilter(watched, event)
 
     def showEvent(self, event):
         parent = self.parentWidget()
@@ -310,6 +342,14 @@ class MessageBox(Dialog):
 
     def _resize_buttons(self, *_):
         equal_buttons(list(self._buttons))
+
+    def _required_height(self, width):
+        """Длинный переносимый текст не должен обрезаться при ужатой ширине."""
+        layout = self.layout()
+        if layout is None:
+            return 0
+        measured = layout.totalHeightForWidth(max(160, int(width)))
+        return max(0, int(measured))
 
     def _finish_button(self, button):
         role = self._roles.get(button)

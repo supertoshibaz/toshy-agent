@@ -126,6 +126,13 @@ class CentralWorkspaceContainer(QWidget):
                          and self.bottom_panel.geometry().contains(event.position().toPoint()))):
             chat = self.central_stack.currentWidget()
             if isinstance(chat, ChatView) and chat.scroll_area.isVisible():
+                # A wheel over the composer card must never scroll the chat.
+                from PySide6.QtWidgets import QApplication
+                widget = QApplication.widgetAt(event.globalPosition().toPoint())
+                input_card = getattr(chat, 'input_card', None)
+                if widget is not None and input_card is not None and (widget is input_card or input_card.isAncestorOf(widget)):
+                    event.accept()
+                    return
                 chat.wheelEvent(event)
                 return
         super().wheelEvent(event)
@@ -209,6 +216,9 @@ class MainWindow(QMainWindow):
         restore_project_identity(self.state_manager.state)
         self.async_runner = AsyncRunner(self)
         self.task_client = SessionApiClient(base_url=core_process.base_url)
+        # Контроллер меток живёт вне деревьев: они только эмитят сигналы шины.
+        from ui.session_marks import init_session_marks
+        self.session_marks_client = init_session_marks(self)
         from core.paths import APP_PATHS
         self.root_dir = APP_PATHS.root
 

@@ -16,6 +16,8 @@ class BackupSettings(SettingsPage):
         super().__init__(tr('nav.backups'),tr('ui.caption.906d565b705c'),('App','Workspaces','Projects','Backups'),parent)
         self.client=SessionApiClient(base_url=core_process.base_url)
         self.runner=AsyncRunner(self,max_threads=1);self.busy=False;self.value={};self._loaded=False
+        self._loading=False;self._pending_save=False
+        self._save_timer=QTimer(self);self._save_timer.setSingleShot(True);self._save_timer.setInterval(450);self._save_timer.timeout.connect(self._save)
         self.directory=QLineEdit(self)
         chooser=QWidget(self);row=QHBoxLayout(chooser);row.setContentsMargins(0,0,0,0)
         row.addWidget(self.directory);browse=set_icon(QPushButton('',chooser), 'more', square=True);row.addWidget(browse)
@@ -28,7 +30,6 @@ class BackupSettings(SettingsPage):
         self.history=localize(QCheckBox('',self), 'ui.backup_settings.include_internal_file_history_13c4');self.history.setChecked(True)
         self.add_row(SettingRow(tr('ui.backup_settings.history_1417'),'',self.history,parent=self))
         controls=QWidget(self);buttons=QHBoxLayout(controls);buttons.setContentsMargins(0,0,0,0)
-        save=localize(QPushButton('',controls), 'ui.widget.save_settings_d325');save.clicked.connect(self._save);buttons.addWidget(save)
         create=localize(QPushButton('',controls), 'ui.backup_settings.create_backup_now_bfe7');create.clicked.connect(self._create);buttons.addWidget(create)
         refresh=localize(QPushButton('',controls), 'ui.plugin_library.refresh_list_163a');refresh.clicked.connect(self.reload);buttons.addWidget(refresh)
         self.add_row(SettingRow(tr('ui.backup_settings.actions_cad1'),'',controls,parent=self))
@@ -38,6 +39,10 @@ class BackupSettings(SettingsPage):
         self.add_row(SettingRow(tr('ui.backup_settings.status_ca28'),'',self.note,parent=self))
         help_text=localize(QLabel('',self), 'ui.backup_settings.restore_from_the_toshy_directory_while_c856')
         help_text.setWordWrap(True);self.add_row(SettingRow(tr('ui.backup_settings.restore_8442'),'',help_text,parent=self))
+        self.directory.textChanged.connect(self._queue_save)
+        self.hours.valueChanged.connect(self._queue_save)
+        self.keep.valueChanged.connect(self._queue_save)
+        self.history.toggled.connect(self._queue_save)
         self.timer=QTimer(self);self.timer.setInterval(60000);self.timer.timeout.connect(self._tick);self.timer.start()
         core_process.status_changed.connect(lambda online,_:self.reload() if online and not self._loaded else None)
         QTimer.singleShot(0,self.reload)
@@ -56,9 +61,19 @@ class BackupSettings(SettingsPage):
         super().showEvent(event)
         if not self._loaded:self.reload()
 
+    def hideEvent(self,event):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._save()
+        super().hideEvent(event)
+
     def _browse(self):
         directory=QFileDialog.getExistingDirectory(self,'Папка резервных копий',self.directory.text())
         if directory:bind_caption(self.directory, directory)
+
+    def _queue_save(self, *_):
+        if self._loaded and not self._loading:
+            self._save_timer.start()
 
     def _run(self,fn,done,freeze=False):
         if self.busy:return
@@ -69,19 +84,32 @@ class BackupSettings(SettingsPage):
             if freeze:window.setEnabled(True)
             if error:bind_caption(self.note, str(error))
             else:done(value)
+            if self._pending_save and not self.busy:
+                self._pending_save=False
+                self._save_timer.start()
         self.runner.submit(fn,lambda value:finish(value),lambda error:finish(None,error))
 
     def reload(self):
         if self.busy or not core_process.is_running():return
         def loaded(value):
-            self.value=value['settings'];self._loaded=True
-            bind_caption(self.directory, self.value['directory']);self.hours.setValue(self.value['interval_hours'])
-            self.keep.setValue(self.value['keep']);self.history.setChecked(self.value['include_history'])
-            self.list.clear()
-            for item in value['items']:add_caption_item(self.list, item['path']+tr('ui.caption.e6a41a6c09cb', v0=item['size']//1024))
+            self._loading=True
+            try:
+                self.value=value['settings']
+                bind_caption(self.directory, self.value['directory']);self.hours.setValue(self.value['interval_hours'])
+                self.keep.setValue(self.value['keep']);self.history.setChecked(self.value['include_history'])
+                self.list.clear()
+                for item in value['items']:add_caption_item(self.list, item['path']+tr('ui.caption.e6a41a6c09cb', v0=item['size']//1024))
+                self._loaded=True
+            finally:
+                self._loading=False
         self._run(lambda:self._request('status'),loaded)
 
     def _save(self):
+        if not self._loaded or self._loading:
+            return
+        if self.busy:
+            self._pending_save=True
+            return
         body=dict(directory=self.directory.text(),interval_hours=self.hours.value(),keep=self.keep.value(),include_history=self.history.isChecked())
         def saved(value):self.value=value;set_text(self.note, 'ui.backup_settings.settings_saved_db02')
         self._run(lambda:self._request('settings',body),saved)

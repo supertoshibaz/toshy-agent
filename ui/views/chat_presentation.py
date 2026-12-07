@@ -76,18 +76,32 @@ class UserTurnLayout(QLayout):
     def hasHeightForWidth(self):
         return True
 
-    def _body_height(self, width):
+    def _bubble_width(self, rect_width):
+        """The single width source for the bubble inside a full-width turn."""
+        return max(1, int(rect_width * .75))
+
+    def _body_height(self, rect_width):
         if not self._items:
             return 0
         item = self._items[0]
-        value = item.heightForWidth(max(1, int(width * .75))) if item.hasHeightForWidth() else -1
+        target = self._bubble_width(rect_width)
+        value = item.heightForWidth(target) if item.hasHeightForWidth() else -1
         return max(item.minimumSize().height(), value if value >= 0 else item.sizeHint().height())
 
     def heightForWidth(self, width):
-        return self._body_height(width) + (self.spacing() + self._items[1].sizeHint().height() if len(self._items) > 1 else 0) + self.contentsMargins().bottom()
+        return self._body_height(width) + (
+            self.spacing() + self._items[1].sizeHint().height() if len(self._items) > 1 else 0
+        ) + self.contentsMargins().bottom()
 
     def sizeHint(self):
-        width = max(1, self._items[0].sizeHint().width() * 4 // 3) if self._items else 1
+        # The turn is always full width (Expanding). Never derive the column
+        # width from the bubble's own content size hint: a bubble rendered at a
+        # stale narrow width would then keep re-applying that narrow width.
+        measured = self.geometry().width()
+        if measured <= 1:
+            parent = self.parentWidget()
+            measured = parent.width() if parent is not None else 320
+        width = max(1, int(measured))
         return QSize(width, self.heightForWidth(width))
 
     def minimumSize(self):
@@ -98,7 +112,7 @@ class UserTurnLayout(QLayout):
         super().setGeometry(rect)
         if not self._items:
             return
-        width = max(1, int(rect.width() * .75))
+        width = self._bubble_width(rect.width())
         left = rect.x() + rect.width() - width
         height = self._body_height(rect.width())
         self._items[0].setGeometry(QRect(left, rect.y(), width, height))
@@ -130,8 +144,8 @@ class MessageActions(QWidget):
         if kind == 'user':
             self.row.addStretch(1)
         from ui.views.chat_selection import copy_from_menu
-        self.add_button('copy', tr('ui.chat_references.copy_text_3cbc'), lambda: copy_from_menu(turn, False))
-        self.add_button('copy_markdown', tr('ui.caption.4e3615ffa9af'), lambda: copy_from_menu(turn, True))
+        self.add_button('copy', tr('ui.chat_references.copy_text_3cbc'), lambda: copy_from_menu(turn, False), copy_feedback=True)
+        self.add_button('copy_markdown', tr('ui.caption.4e3615ffa9af'), lambda: copy_from_menu(turn, True), copy_feedback=True)
         self.add_button('edit', tr('ui.caption.ddd61b334fcd') if kind == 'thought' else tr('ui.caption.c763f84fd960'), turn._toggle_edit_mode)
         if kind != 'thought':
             self.add_button('reply', tr('ui.chat_references.reply_to_a_message_or_selected_86ad'), self.reply)
@@ -176,7 +190,7 @@ class MessageActions(QWidget):
         # Only clicks belong to the footer. Let wheel events reach QScrollArea.
         event.ignore()
 
-    def add_button(self, key, tooltip, callback):
+    def add_button(self, key, tooltip, callback, *, copy_feedback=False):
         button = QToolButton(self)
         button.setObjectName('MessageActionBtn')
         bind_source(button, tooltip, setter='setToolTip')
@@ -187,7 +201,14 @@ class MessageActions(QWidget):
         set_icon(button, key, size=18)
         button.setIconSize(QSize(18, 18))
         policy = button.sizePolicy(); policy.setRetainSizeWhenHidden(True); button.setSizePolicy(policy)
-        button.clicked.connect(callback)
+        if copy_feedback:
+            from ui.widgets.copy_feedback import attach_copy_feedback
+            feedback = attach_copy_feedback(
+                button, callback, idle_icon=key, icon_size=18,
+                idle_tooltip=lambda b=button, t=tooltip: bind_source(b, t, setter='setToolTip'))
+            button.clicked.connect(feedback.action)
+        else:
+            button.clicked.connect(callback)
         self.row.addWidget(button)
         self.buttons[key] = button
         button.hide()

@@ -529,10 +529,11 @@ async def _stream_completion(client, connection, messages, tools=None, response_
                         # the pipeline still validates every generated argument.
                         payload['response_format'] = {'type': 'json_object'}
                         retry = True
-                    elif (attempt < 3 and response.status_code in {400,422} and payload.get('tool_choice')=='none'
-                            and not payload.get('tools') and 'tool_choice' in raw):
-                        # Some compatible servers reject this redundant field
-                        # when there are no schemas. The runtime gate remains.
+                    elif (attempt < 3 and response.status_code in {400,422} and 'tool_choice' in raw
+                            and payload.get('tool_choice') is not None):
+                        # Some compatible servers reject the tool_choice control
+                        # field. Drop only tool_choice and keep the tools block,
+                        # so a finalizing pass keeps its prefix-identical tools.
                         payload.pop('tool_choice');retry=True
                     else:
                         raise safe_error(response, raw, connection)

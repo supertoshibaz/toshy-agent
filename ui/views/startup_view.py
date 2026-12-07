@@ -238,7 +238,7 @@ class SettingsPage(QScrollArea):
         self.body_layout.setSizeConstraint(QLayout.SetMinimumSize)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.body_layout.setContentsMargins(18, 16, 18, 20)
+        self.body_layout.setContentsMargins(18, 16, 18, 28)
         self.body_layout.setSpacing(0)
 
         heading = bind_source(QLabel(body), title)
@@ -258,7 +258,7 @@ class SettingsPage(QScrollArea):
         self.rows_host = QWidget(body)
         self.rows_host.setObjectName("StartupSettingsRows")
         self.rows_layout = QVBoxLayout(self.rows_host)
-        self.rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.rows_layout.setContentsMargins(0, 0, 0, 8)
         self.rows_layout.setSpacing(0)
         self.body_layout.addWidget(self.rows_host)
         self.body_layout.addStretch(1)

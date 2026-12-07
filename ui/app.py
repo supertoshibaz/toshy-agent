@@ -17,6 +17,10 @@ def run_app():
     report_startup_phase(tr('ui.caption.1f3fb73b472f'))
     os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "1"
     os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
+    # Application UI scale is stored for the next launch. QT_SCALE_FACTOR must
+    # be set before QApplication is created, before any Qt windowing happens.
+    from ui.scale_preferences import scale_preferences
+    os.environ["QT_SCALE_FACTOR"] = str(scale_preferences.percent / 100.0)
 
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough

@@ -853,8 +853,8 @@ class ModuleRegistry:
         context: Optional[ExecutionContext] = None,
         tools: Optional[Dict[str, BaseTool]] = None,
     ) -> str:
-        from core.reasoning_control import finish_requested, BLOCKED_TOOL
-        if finish_requested(context):return BLOCKED_TOOL
+        from core.reasoning_control import finish_requested, refusal_text
+        if finish_requested(context):return refusal_text(context)
         active_tools = self.tools if tools is None else tools
         tool = active_tools.get(name)
         if not tool and name != 'multi_tool_use.parallel':
@@ -864,7 +864,7 @@ class ModuleRegistry:
                 from core.parallel_tools import execute_parallel
                 return await execute_parallel(self, args, context, active_tools)
             async def execute(payload):
-                if finish_requested(context):return BLOCKED_TOOL
+                if finish_requested(context):return refusal_text(context)
                 selected = active_tools.get(payload['name'])
                 if selected is None:
                     raise ValueError('Расширение запросило недоступный инструмент.')

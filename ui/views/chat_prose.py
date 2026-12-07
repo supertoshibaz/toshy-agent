@@ -49,6 +49,9 @@ class ChatProseView(QTextBrowser):
         policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         policy.setHeightForWidth(True); self.setSizePolicy(policy)
         self.setFixedHeight(0)
+        # The one wrap width this document is allowed to have. Only
+        # apply_wrap() may write it, and it always tracks the painted width.
+        self._wrap_width = 0
 
     def set_markup(self, markup):
         if markup == self._markup:
@@ -66,18 +69,57 @@ class ChatProseView(QTextBrowser):
             if cursor.selectedText() == selected:
                 self.setTextCursor(cursor)
         apply_quote_ranges(self, self._chat_quote_ranges)
+        # Qt's own setHtml() resets the page width to the viewport width; publish
+        # our authoritative wrap width again so a re-render cannot leave a page
+        # width that disagrees with the geometry the text is painted in.
+        self.apply_wrap(self._wrap_width or self.viewport().width())
         self.verticalScrollBar().setValue(0)
         self.horizontalScrollBar().setValue(0)
         self.updateGeometry()
 
-    def heightForWidth(self, width):
-        self.document().setTextWidth(max(1, width))
+    def apply_wrap(self, width):
+        """The only writer of the document width.
+
+        The wrap width must always be the width the text is actually painted
+        at, otherwise a measurement from a stale geometry leaves the paragraph
+        column narrow while the widget itself is already wide.
+        """
+        width = max(1, int(width))
+        if width != self._wrap_width:
+            self._wrap_width = width
+            self.document().setTextWidth(width)
         return max(0, ceil(self.document().size().height()))
+
+    def heightForWidth(self, width):
+        """Pure measurement: never leaves a different wrap width behind.
+
+        QLayout queries this for provisional widths (pre-layout geometry,
+        size hints, sibling negotiations). Mutating the live document here
+        permanently re-wrapped the visible text at that provisional width.
+        """
+        document = self.document()
+        target = max(1, int(width))
+        previous = self._wrap_width or max(1, self.viewport().width())
+        if target == document.textWidth():
+            return max(0, ceil(document.size().height()))
+        document.setTextWidth(target)
+        height = max(0, ceil(document.size().height()))
+        if int(document.textWidth()) != previous:
+            document.setTextWidth(previous)
+        return height
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        # QAbstractScrollArea also writes the page width on resize; own it here
+        # so exactly one value survives the pass.
+        self.apply_wrap(self.viewport().width())
         if event.oldSize().width() != event.size().width():
             self.geometry_changed.emit()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.apply_wrap(self.viewport().width())
+        self.geometry_changed.emit()
 
     def wheelEvent(self, event):
         event.ignore()

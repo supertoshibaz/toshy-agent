@@ -18,8 +18,8 @@
     "ocr"
   ],
   "locks": {
-    "linux-x86_64.txt": "892a4505a87e18de3e9d1c97f5ce49b2266d9e7cea96b2ed55896b64fbc3086f",
-    "windows-x86_64.txt": "2d866b9f3b9415ac42d5fdc7bbab043be260a01735e1e6618ba050cd506193ec",
+    "linux-x86_64.txt": "b17281e1bedbb9ffb8197478908ea420199be03f14beebc55734407fb7d3bc4d",
+    "windows-x86_64.txt": "623f2012338356cd7e8e88a28b7e3b77bd17a601a2b085a8e6e3d58135e4f20f",
     "pylsp-linux-x86_64.txt": "9d7578d3761befb60e11c2f99b639f83356afe5e99056ddd770af5e2c10e7990",
     "pylsp-windows-x86_64.txt": "1cc142f2bfc4c25383c1a05a24e82b000590f445c2dee755df17a21df1b35f40"
   },

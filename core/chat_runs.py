@@ -410,3 +410,15 @@ def resume_protocol(data):
             and messages and isinstance(messages[-1], AIMessage) and not messages[-1].tool_calls):
         messages.pop()  # regenerate the interrupted answer, not its prefix
     return messages
+
+
+def mark_interrupted_runs(sessions_dir):
+    """Свежий процесс ядра не может иметь живых запусков: помечаем прерванными."""
+    from pathlib import Path
+    total = 0
+    for path in Path(sessions_dir).glob('*/session.sqlite'):
+        try:
+            total += SQLiteStore(path).mark_running_as_interrupted()
+        except Exception:
+            continue
+    return total
