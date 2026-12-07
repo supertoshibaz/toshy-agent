@@ -18,10 +18,10 @@
     "ocr"
   ],
   "locks": {
-    "linux-x86_64.txt": "b17281e1bedbb9ffb8197478908ea420199be03f14beebc55734407fb7d3bc4d",
-    "windows-x86_64.txt": "623f2012338356cd7e8e88a28b7e3b77bd17a601a2b085a8e6e3d58135e4f20f",
-    "pylsp-linux-x86_64.txt": "9d7578d3761befb60e11c2f99b639f83356afe5e99056ddd770af5e2c10e7990",
-    "pylsp-windows-x86_64.txt": "1cc142f2bfc4c25383c1a05a24e82b000590f445c2dee755df17a21df1b35f40"
+    "linux-x86_64.txt": "ffcb623714aa804bfe1982a3faf3763a4d8f35dd650c4d3d0c1eba126f788e05",
+    "windows-x86_64.txt": "744a1bcd5e3b635d18444fcf06838625e2f36b31a10bd204a7620bb499e4d3a8",
+    "pylsp-linux-x86_64.txt": "2455166497081b01251a1e28b0b806fa2f6aac6728fdd5e9b38bf0b63c8d8016",
+    "pylsp-windows-x86_64.txt": "082696921e9cba51d2f47fdb24005233499cefe8aaee7cfa25a413aee167507e"
   },
   "resources_sha256": "f32c02b7e4213380cd8f3e335ad5ca1b65c411ac29523f124a909383c82f6ecd",
   "versions": {
